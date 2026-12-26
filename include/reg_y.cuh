@@ -1,0 +1,326 @@
+#pragma once
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+// reg-y: Register-resident Y (Reg-Y) HFMA2 tile micro-kernel for GP100 (sm_60)
+// and other SIMT FP16x2 GPUs without Tensor Cores.
+//
+// Key idea:
+//   - Only the weight/A tile (sW[2][BK][BM + 8]) goes through shared memory (1-way LDS.128).
+//   - The activation/B tile (Y) stays 100% in registers across warp lanes and is broadcast
+//     via __shfl_sync + PTX fma.rn.f16x2 (.H0_H0 / .H1_H1) modifiers.
+//   - Periodic FP16 -> FP32 accumulation flushes prevent long-K FP16 saturation/drift while
+//     running the inner loop at full 2:1 HFMA2 rate with STACK:0.
+
+namespace reg_y {
+
+// Dual HFMA2 outer-product step:
+//   c0 += w_m2 * (y_n2.lo, y_n2.lo)   -> SASS HFMA2 ..., R_y.H0_H0
+//   c1 += w_m2 * (y_n2.hi, y_n2.hi)   -> SASS HFMA2 ..., R_y.H1_H1
+static __device__ __forceinline__ void hfma2_h0h1(
+        uint32_t & c0, uint32_t & c1, uint32_t w_m2, uint32_t y_n2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600
+    asm("{\n\t"
+        ".reg .b16 h0, h1;\n\t"
+        ".reg .b32 y00, y11;\n\t"
+        "mov.b32 {h0, h1}, %3;\n\t"
+        "mov.b32 y00, {h0, h0};\n\t"
+        "mov.b32 y11, {h1, h1};\n\t"
+        "fma.rn.f16x2 %0, %2, y00, %0;\n\t"
+        "fma.rn.f16x2 %1, %2, y11, %1;\n\t"
+        "}"
+        : "+r"(c0), "+r"(c1) : "r"(w_m2), "r"(y_n2));
+#else
+    const half2 w  = *reinterpret_cast<const half2 *>(&w_m2);
+    const half2 y  = *reinterpret_cast<const half2 *>(&y_n2);
+    const half2 y0 = __low2half2(y);
+    const half2 y1 = __high2half2(y);
+    half2 a0 = *reinterpret_cast<const half2 *>(&c0);
+    half2 a1 = *reinterpret_cast<const half2 *>(&c1);
+    a0 = __hfma2(w, y0, a0);
+    a1 = __hfma2(w, y1, a1);
+    c0 = *reinterpret_cast<const uint32_t *>(&a0);
+    c1 = *reinterpret_cast<const uint32_t *>(&a1);
+#endif
+}
+
+// Interleave two 8-half columns (y0, y1) loaded as uint4 into 8 packed (y0[k], y1[k]) half2 pairs.
+static __device__ __forceinline__ void pack_pair_k8(
+        uint4 y0, uint4 y1, uint32_t out[8]) {
+    const uint32_t a[4] = { y0.x, y0.y, y0.z, y0.w };
+    const uint32_t b[4] = { y1.x, y1.y, y1.z, y1.w };
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        out[t * 2 + 0] = __byte_perm(a[t], b[t], 0x5410);
+        out[t * 2 + 1] = __byte_perm(a[t], b[t], 0x7632);
+    }
+}
+
+// Core Reg-Y K-tile MMA:
+//   - sW_st: [BK][BM + 8] staged weights (conflict-free uint4 LDS.128 per thread along M)
+//   - y_reg: [K_PER_LANE] register-resident Y pairs owned by this lane
+//   - h_acc: [4][TN] FP16x2 accumulators (8 rows x TN columns per thread)
+//   - Lane mapping inside each 32-thread warp:
+//       lm = lane & 7 (8 row-groups of 8 rows = 64 rows = BM)
+//       ln = lane >> 3 (4 col-groups of TN cols = WARP_N)
+//       y_pair = lane & (PAIRS - 1), y_kgrp = lane / PAIRS
+template <int BK, int TN, int PAIRS, int K_PER_LANE, int SW_STRIDE>
+static __device__ __forceinline__ void mma_k_tile(
+        const half (* __restrict__ sW_st)[SW_STRIDE],
+        int tm_base,
+        int ln,
+        const uint32_t * __restrict__ y_reg,
+        uint32_t h_acc[4][TN]) {
+    constexpr int TN2 = TN / 2;
+    uint4 wr[2];
+    wr[0] = *reinterpret_cast<const uint4 *>(&sW_st[0][tm_base]);
+#pragma unroll
+    for (int k = 0; k < BK; ++k) {
+        const int sc = k & 1;
+        const int sn = sc ^ 1;
+        if (k + 1 < BK) {
+            wr[sn] = *reinterpret_cast<const uint4 *>(&sW_st[k + 1][tm_base]);
+        }
+        const uint32_t wv[4] = { wr[sc].x, wr[sc].y, wr[sc].z, wr[sc].w };
+        const uint32_t y_src = y_reg[k & (K_PER_LANE - 1)];
+        const int kg = k / K_PER_LANE;
+#pragma unroll
+        for (int p = 0; p < TN2; ++p) {
+            const uint32_t yp = __shfl_sync(0xffffffffu, y_src, kg * PAIRS + ln * TN2 + p);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                hfma2_h0h1(h_acc[i][p * 2 + 0], h_acc[i][p * 2 + 1], wv[i], yp);
+            }
+        }
+    }
+}
+
+// Flush FP16x2 tile accumulators into FP32 with optional per-column scale and zero h_acc.
+template <int TN>
+static __device__ __forceinline__ void flush_f32(
+        uint32_t h_acc[4][TN],
+        float    f_acc[8][TN],
+        const float scales[TN]) {
+#pragma unroll
+    for (int j = 0; j < TN; ++j) {
+        const float sc = scales[j];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&h_acc[i][j]));
+            f_acc[i * 2 + 0][j] += f2.x * sc;
+            f_acc[i * 2 + 1][j] += f2.y * sc;
+            h_acc[i][j] = 0u;
+        }
+    }
+}
+
+template <int TN>
+static __device__ __forceinline__ void flush_f32_unscaled(
+        uint32_t h_acc[4][TN],
+        float    f_acc[8][TN]) {
+#pragma unroll
+    for (int j = 0; j < TN; ++j) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&h_acc[i][j]));
+            f_acc[i * 2 + 0][j] += f2.x;
+            f_acc[i * 2 + 1][j] += f2.y;
+            h_acc[i][j] = 0u;
+        }
+    }
+}
+
+// Reference FP16 -> FP32 GEMM: D[N, M] = W[M, K] * Y[N, K]^T (both row-major along K, D col-major ldc >= M).
+// Tile: BM=64, BN=64, THR=128 (4 warps), BK=32, double-buffered sW (9 KB SMEM), LDG.128 for W & Y, Stream-K or 2D grid.
+template <int BN = 64, int K_FLUSH = 256, bool STREAM_K = true, int MIN_CTAS = 4>
+__launch_bounds__(128, MIN_CTAS)
+static __global__ void gemm_f16_kernel(
+        const half * __restrict__ W,
+        const half * __restrict__ Y,
+        float      * __restrict__ D,
+        int M, int N, int K,
+        int ldw, int ldy, int ldc,
+        int n_ctas) {
+    constexpr int BM         = 64;
+    constexpr int THR        = 128;
+    constexpr int NW         = THR >> 5;       // 4 warps
+    constexpr int BK         = 32;
+    constexpr int WARP_N     = BN / NW;        // 16 for BN=64
+    constexpr int TN         = WARP_N / 4;     // 4 for BN=64
+    constexpr int PAIRS      = WARP_N / 2;     // 8 for BN=64
+    constexpr int K_GRPS     = 32 / PAIRS;     // 4 for BN=64
+    constexpr int K_PER_LANE = BK / K_GRPS;    // 8 for BN=64 (1x LDG.128 per col)
+    constexpr int SW_STRIDE  = BM + 8;         // 72: 1-way LDS.128 bank-conflict-free
+    constexpr int TPC        = K_FLUSH / BK;   // K-tiles per FP32 flush
+
+    static_assert(BN == 64, "reference gemm_f16_kernel uses BN=64 (K_PER_LANE=8, BK=32)");
+    static_assert(K_FLUSH >= BK && (K_FLUSH % BK) == 0, "K_FLUSH must be a multiple of BK");
+
+    __shared__ alignas(16) half sW[2][BK][SW_STRIDE];
+
+    const int tid     = threadIdx.x;
+    const int wid     = tid >> 5;
+    const int lane    = tid & 31;
+    const int lm      = lane & 7;
+    const int ln      = lane >> 3;
+    const int tm_base = lm * 8;
+    const int tn_base = wid * WARP_N + ln * TN;
+
+    // Conflict-free sW staging: warp-uniform w_h (0 or 1 -> 16 halves via 2x LDG.128), contiguous w_r (0..63).
+    const int w_r    = tid & 63;
+    const int w_h    = tid >> 6;
+    const int y_pair = lane & (PAIRS - 1);
+    const int y_kgrp = lane / PAIRS;
+    const int y_col0 = wid * WARP_N + y_pair * 2;
+    const int y_k0   = y_kgrp * K_PER_LANE;
+
+    const int tiles_m    = (M + BM - 1) / BM;
+    const int tiles_n    = (N + BN - 1) / BN;
+    const int n_kt       = K / BK;
+    const int total_work = tiles_m * tiles_n * n_kt;
+
+    int w_start, w_end;
+    if constexpr (STREAM_K) {
+        w_start = (int) (((int64_t) total_work * blockIdx.x) / n_ctas);
+        w_end   = (int) (((int64_t) total_work * (blockIdx.x + 1)) / n_ctas);
+    } else {
+        const int tile_id = blockIdx.y * tiles_m + blockIdx.x;
+        w_start = tile_id * n_kt;
+        w_end   = w_start + n_kt;
+    }
+
+    int cur_w = w_start;
+    while (cur_w < w_end) {
+        const int tile_id  = cur_w / n_kt;
+        const int kt_start = cur_w - tile_id * n_kt;
+        const int kt_end   = min(w_end, (tile_id + 1) * n_kt) - tile_id * n_kt;
+        const bool is_full = (!STREAM_K) || (kt_start == 0 && kt_end == n_kt);
+        const int blk_m    = (tile_id % tiles_m) * BM;
+        const int blk_n    = (tile_id / tiles_m) * BN;
+
+        const uint4 * Wp = (blk_m + w_r < M)
+            ? reinterpret_cast<const uint4 *>(W + int64_t(blk_m + w_r) * ldw)
+            : nullptr;
+        const half * Yp0 = (blk_n + y_col0 + 0 < N) ? (Y + int64_t(blk_n + y_col0 + 0) * ldy + y_k0) : nullptr;
+        const half * Yp1 = (blk_n + y_col0 + 1 < N) ? (Y + int64_t(blk_n + y_col0 + 1) * ldy + y_k0) : nullptr;
+
+        uint32_t h_acc[4][TN];
+        float    f_acc[8][TN];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < TN; ++j)
+                h_acc[i][j] = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < TN; ++j)
+                f_acc[i][j] = 0.0f;
+
+        uint4 w_q0, w_q1;
+        uint32_t y_reg[K_PER_LANE];
+        uint4 yr0_pf, yr1_pf;
+
+        auto load_w = [&](int kt) {
+            if (Wp) {
+                w_q0 = __ldg(Wp + kt * 4 + w_h * 2 + 0);
+                w_q1 = __ldg(Wp + kt * 4 + w_h * 2 + 1);
+            } else {
+                w_q0 = make_uint4(0u, 0u, 0u, 0u);
+                w_q1 = make_uint4(0u, 0u, 0u, 0u);
+            }
+        };
+        auto store_w = [&](int st) {
+            const half * hp0 = reinterpret_cast<const half *>(&w_q0);
+            const half * hp1 = reinterpret_cast<const half *>(&w_q1);
+            const int k_off = w_h * 16;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sW[st][k_off + 0 + i][w_r] = hp0[i];
+                sW[st][k_off + 8 + i][w_r] = hp1[i];
+            }
+        };
+        auto pf_y = [&](int kt) {
+            const int koff = kt * BK;
+            yr0_pf = Yp0 ? __ldg(reinterpret_cast<const uint4 *>(Yp0 + koff)) : make_uint4(0u, 0u, 0u, 0u);
+            yr1_pf = Yp1 ? __ldg(reinterpret_cast<const uint4 *>(Yp1 + koff)) : make_uint4(0u, 0u, 0u, 0u);
+        };
+        auto commit_y = [&]() {
+            pack_pair_k8(yr0_pf, yr1_pf, y_reg);
+        };
+
+        load_w(kt_start);
+        pf_y(kt_start);
+        store_w(0);
+        commit_y();
+        __syncthreads();
+
+        for (int kt = kt_start; kt < kt_end; ++kt) {
+            const int st  = (kt - kt_start) & 1;
+            const int nst = st ^ 1;
+            if (kt + 1 < kt_end) {
+                load_w(kt + 1);
+                pf_y(kt + 1);
+            }
+            mma_k_tile<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE>(sW[st], tm_base, ln, y_reg, h_acc);
+            if ((kt % TPC) == (TPC - 1) || kt + 1 == kt_end) {
+                flush_f32_unscaled<TN>(h_acc, f_acc);
+            }
+            if (kt + 1 < kt_end) {
+                store_w(nst);
+                commit_y();
+                __syncthreads();
+            }
+        }
+
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int col = blk_n + tn_base + j;
+            if (col < N) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int row = blk_m + tm_base + i;
+                    if (row < M) {
+                        if (is_full) {
+                            D[int64_t(col) * ldc + row] = f_acc[i][j];
+                        } else {
+                            atomicAdd(&D[int64_t(col) * ldc + row], f_acc[i][j]);
+                        }
+                    }
+                }
+            }
+        }
+
+        cur_w = (tile_id + 1) * n_kt;
+        if (cur_w < w_end) {
+            __syncthreads();
+        }
+    }
+}
+
+// Host launcher: D[N, M] = W[M, K] * Y[N, K]^T (K must be a multiple of 32; ldw/ldy multiples of 8).
+inline cudaError_t gemm_f16(
+        const half * W, const half * Y, float * D,
+        int M, int N, int K,
+        int ldw, int ldy, int ldc,
+        int num_sms = 56,
+        cudaStream_t stream = 0) {
+    const int tiles_m = (M + 63) / 64;
+    const int tiles_n = (N + 63) / 64;
+    const int total_tiles = tiles_m * tiles_n;
+    const bool use_sk = (total_tiles < num_sms * 4) && (K >= 256);
+    if (use_sk) {
+        const int n_ctas = num_sms * 4;
+        cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(float), stream);
+        if (err != cudaSuccess) return err;
+        gemm_f16_kernel<64, 256, true, 4><<<n_ctas, 128, 0, stream>>>(W, Y, D, M, N, K, ldw, ldy, ldc, n_ctas);
+    } else {
+        dim3 grid(tiles_m, tiles_n);
+        gemm_f16_kernel<64, 256, false, 4><<<grid, 128, 0, stream>>>(W, Y, D, M, N, K, ldw, ldy, ldc, 0);
+    }
+    return cudaGetLastError();
+}
+
+} // namespace reg_y

@@ -1,6 +1,5 @@
-*.i
-*.ii
-*.gpu
-*.ptx
+build/
+*.o
 *.cubin
-*.fatbin
+*.ptx
+bench_reg_y
