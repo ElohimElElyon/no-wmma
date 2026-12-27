@@ -43,6 +43,8 @@ Auto-detects sibling `no-*` headers via `__has_include` (`0` spills across all 2
 - `reg_y::Fp8RowWLoader` (`no-fp8`)
 - `reg_y::Nvfp4B16WLoader` (`no-fp4`)
 - `reg_y::Int8RowWLoader` (`no-int`, 3-ALU `PRMT` subnormal)
+- `reg_y::Q8_0WLoader` (`no-int`, ggml 34B `block_q8_0` via 3-ALU `PRMT` subnormal)
+- `reg_y::Q4_0WLoader` (`no-int`, ggml 18B `block_q4_0` via zero-`HSUB2` subnormal)
 
 ## Benchmarks (Tesla P100-PCIE-16GB, `sm_60`, 56 SMs)
 

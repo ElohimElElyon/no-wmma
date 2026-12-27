@@ -307,6 +307,179 @@ struct Int8RowWLoader {
         }
     }
 };
+
+namespace loader_detail {
+// Safe 2-byte-aligned 32-bit load for 34B block_q8_0 and 18B block_q4_0 structs.
+__device__ __forceinline__ uint32_t load_u32_align2(const void * p) {
+    const uint16_t * p16 = reinterpret_cast<const uint16_t *>(p);
+    return static_cast<uint32_t>(__ldg(p16)) | (static_cast<uint32_t>(__ldg(p16 + 1)) << 16);
+}
+} // namespace loader_detail
+
+// ----------------------------------------------------------------------------
+// 5. ggml Q8_0 (34B/32 weights: half d + int8_t qs[32])
+//    Uses 3-ALU PRMT subnormal unpack no_int8x4_to_half2x2_sub_p24_raw (* 2^-24).
+// ----------------------------------------------------------------------------
+struct Q8_0WLoader {
+    struct Params {
+        const uint8_t * W;              // row-major array of 34-byte block_q8_0
+        int             stride_w_bytes; // (K / 32) * 34
+    };
+    const uint8_t * row_ptr;
+    int             cur_k;
+    bool            valid;
+    uint4           q;
+    float           d_f;
+
+    __device__ __forceinline__ void init(const Params & p, int row, int M, int k0) {
+        valid   = (row < M);
+        row_ptr = valid ? (p.W + int64_t(row) * p.stride_w_bytes) : nullptr;
+        cur_k   = k0;
+        q       = make_uint4(0u, 0u, 0u, 0u);
+        d_f     = 0.0f;
+    }
+
+    __device__ __forceinline__ void load_and_advance(int bk) {
+        if (valid) {
+            const uint8_t * bp = row_ptr + (cur_k >> 5) * 34;
+            d_f = __half2float(__ldg(reinterpret_cast<const half *>(bp)));
+            const uint8_t * qp = bp + 2 + ((cur_k & 16) ? 16 : 0);
+            q.x = loader_detail::load_u32_align2(qp + 0);
+            q.y = loader_detail::load_u32_align2(qp + 4);
+            q.z = loader_detail::load_u32_align2(qp + 8);
+            q.w = loader_detail::load_u32_align2(qp + 12);
+            cur_k += bk;
+        }
+    }
+
+    __device__ __forceinline__ void unpack_h2(half2 out[8]) const {
+        constexpr uint32_t k32768 = 0x78007800u;
+        const half2 h32k = *reinterpret_cast<const half2 *>(&k32768);
+        const half2 sc_a = __float2half2_rn(512.0f * d_f);
+        const half2 sc_b = __float2half2_rn(-128.0f * d_f);
+        const uint32_t w[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            half2 ev, od;
+            no_int8x4_to_half2x2_sub_p24_raw(w[i], ev, od);
+            ev = __hfma2(__hmul2(ev, h32k), sc_a, sc_b);
+            od = __hfma2(__hmul2(od, h32k), sc_a, sc_b);
+            const uint32_t ue = *reinterpret_cast<const uint32_t *>(&ev);
+            const uint32_t uo = *reinterpret_cast<const uint32_t *>(&od);
+            const uint32_t r0 = __byte_perm(ue, uo, 0x5410u);
+            const uint32_t r1 = __byte_perm(ue, uo, 0x7632u);
+            out[i * 2 + 0] = *reinterpret_cast<const half2 *>(&r0);
+            out[i * 2 + 1] = *reinterpret_cast<const half2 *>(&r1);
+        }
+    }
+
+    template <int SW_STRIDE>
+    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+        constexpr uint32_t k32768 = 0x78007800u;
+        const half2 h32k = *reinterpret_cast<const half2 *>(&k32768);
+        const half2 sc_a = __float2half2_rn(512.0f * d_f);
+        const half2 sc_b = __float2half2_rn(-128.0f * d_f);
+        const uint32_t w[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            half2 ev, od;
+            no_int8x4_to_half2x2_sub_p24_raw(w[i], ev, od);
+            ev = __hfma2(__hmul2(ev, h32k), sc_a, sc_b);
+            od = __hfma2(__hmul2(od, h32k), sc_a, sc_b);
+            const half * pe = reinterpret_cast<const half *>(&ev);
+            const half * po = reinterpret_cast<const half *>(&od);
+            sW_wr_ptr[(i * 4 + 0) * SW_STRIDE] = pe[0];
+            sW_wr_ptr[(i * 4 + 1) * SW_STRIDE] = po[0];
+            sW_wr_ptr[(i * 4 + 2) * SW_STRIDE] = pe[1];
+            sW_wr_ptr[(i * 4 + 3) * SW_STRIDE] = po[1];
+        }
+    }
+};
+
+// ----------------------------------------------------------------------------
+// 6. ggml Q4_0 (18B/32 weights: half d + uint8_t qs[16]; lo=0..15, hi=16..31)
+//    Uses zero-HSUB2 subnormal unpack no_int4x4_{lo,hi}_to_half2x2_sub_raw (* 2^-18).
+// ----------------------------------------------------------------------------
+struct Q4_0WLoader {
+    struct Params {
+        const uint8_t * W;              // row-major array of 18-byte block_q4_0
+        int             stride_w_bytes; // (K / 32) * 18
+    };
+    const uint8_t * row_ptr;
+    int             cur_k;
+    bool            valid;
+    bool            is_hi;
+    uint4           q;
+    float           d_f;
+
+    __device__ __forceinline__ void init(const Params & p, int row, int M, int k0) {
+        valid   = (row < M);
+        row_ptr = valid ? (p.W + int64_t(row) * p.stride_w_bytes) : nullptr;
+        cur_k   = k0;
+        is_hi   = false;
+        q       = make_uint4(0u, 0u, 0u, 0u);
+        d_f     = 0.0f;
+    }
+
+    __device__ __forceinline__ void load_and_advance(int bk) {
+        if (valid) {
+            const uint8_t * bp = row_ptr + (cur_k >> 5) * 18;
+            d_f   = __half2float(__ldg(reinterpret_cast<const half *>(bp)));
+            is_hi = ((cur_k & 16) != 0);
+            const uint8_t * qp = bp + 2;
+            q.x = loader_detail::load_u32_align2(qp + 0);
+            q.y = loader_detail::load_u32_align2(qp + 4);
+            q.z = loader_detail::load_u32_align2(qp + 8);
+            q.w = loader_detail::load_u32_align2(qp + 12);
+            cur_k += bk;
+        }
+    }
+
+    __device__ __forceinline__ void unpack_h2(half2 out[8]) const {
+        constexpr uint32_t k32768 = 0x78007800u;
+        const half2 h32k = *reinterpret_cast<const half2 *>(&k32768);
+        const half2 sc_a = __float2half2_rn(8.0f * d_f);
+        const half2 sc_b = __float2half2_rn(-8.0f * d_f);
+        const uint32_t w[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            half2 ev, od;
+            if (!is_hi) no_int4x4_lo_to_half2x2_sub_raw(w[i], ev, od);
+            else        no_int4x4_hi_to_half2x2_sub_raw(w[i], ev, od);
+            ev = __hfma2(__hmul2(ev, h32k), sc_a, sc_b);
+            od = __hfma2(__hmul2(od, h32k), sc_a, sc_b);
+            const uint32_t ue = *reinterpret_cast<const uint32_t *>(&ev);
+            const uint32_t uo = *reinterpret_cast<const uint32_t *>(&od);
+            const uint32_t r0 = __byte_perm(ue, uo, 0x5410u);
+            const uint32_t r1 = __byte_perm(ue, uo, 0x7632u);
+            out[i * 2 + 0] = *reinterpret_cast<const half2 *>(&r0);
+            out[i * 2 + 1] = *reinterpret_cast<const half2 *>(&r1);
+        }
+    }
+
+    template <int SW_STRIDE>
+    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+        constexpr uint32_t k32768 = 0x78007800u;
+        const half2 h32k = *reinterpret_cast<const half2 *>(&k32768);
+        const half2 sc_a = __float2half2_rn(8.0f * d_f);
+        const half2 sc_b = __float2half2_rn(-8.0f * d_f);
+        const uint32_t w[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            half2 ev, od;
+            if (!is_hi) no_int4x4_lo_to_half2x2_sub_raw(w[i], ev, od);
+            else        no_int4x4_hi_to_half2x2_sub_raw(w[i], ev, od);
+            ev = __hfma2(__hmul2(ev, h32k), sc_a, sc_b);
+            od = __hfma2(__hmul2(od, h32k), sc_a, sc_b);
+            const half * pe = reinterpret_cast<const half *>(&ev);
+            const half * po = reinterpret_cast<const half *>(&od);
+            sW_wr_ptr[(i * 4 + 0) * SW_STRIDE] = pe[0];
+            sW_wr_ptr[(i * 4 + 1) * SW_STRIDE] = po[0];
+            sW_wr_ptr[(i * 4 + 2) * SW_STRIDE] = pe[1];
+            sW_wr_ptr[(i * 4 + 3) * SW_STRIDE] = po[1];
+        }
+    }
+};
 #endif
 
 } // namespace reg_y
