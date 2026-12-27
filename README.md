@@ -32,7 +32,16 @@ reg_y::flush_f32<4>(h_acc, f_acc, col_scales);
 | `reg_y::flush_f32_unscaled<TN, TM2>(h_acc, f_acc)` | Periodic FP16x2 -> FP32 accumulation flush (unit scale) |
 | `reg_y::gemv_shfl<WLoader>(...)` | 1D `SHFL_X` GEMV for `N=1..8` (0 SMEM, 0 barriers, `545 GB/s` at `N=1`, `2.1–3.5 TF` at `N=4..8`) |
 | `reg_y::gemm<WLoader>(...)` | Generic Reg-Y GEMM with custom `WLoader` + auto routing (`1D SHFL_X` / `32x16` / `64x32` / `64x64`) + Stream-K |
+| `reg_y::gemm_grouped<WLoader>(...)` | Persistent Grouped-MoE GEMM (1 launch for `E` uneven experts, optional L2 atomic tile queue, 0 `atomicAdd` on `D`) |
 | `reg_y::gemm_f16(...)` | Ready-to-run `F16 -> F32` GEMM/GEMV (`N=1..8` 1D `SHFL_X` + `32x16` / `64x32` / `64x64`) |
+
+### Optional Quantized Loaders (`include/reg_y_loaders.cuh`)
+
+Auto-detects sibling `no-*` headers via `__has_include` (`0` spills across all 2D, 1D `SHFL_X`, and Grouped-MoE paths):
+- `reg_y::Bf16WLoader` (`no-bf16`)
+- `reg_y::Fp8RowWLoader` (`no-fp8`)
+- `reg_y::Nvfp4B16WLoader` (`no-fp4`)
+- `reg_y::Int8RowWLoader` (`no-int`, 3-ALU `PRMT` subnormal)
 
 ## Benchmarks (Tesla P100-PCIE-16GB, `sm_60`, 56 SMs)
 

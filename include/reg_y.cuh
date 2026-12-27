@@ -628,4 +628,231 @@ inline cudaError_t gemm_f16(
     return gemm<Fp16WLoader, 256>({ W, ldw }, Y, D, M, N, K, ldy, ldc, num_sms, stream);
 }
 
+// ----------------------------------------------------------------------------
+// Persistent Grouped-MoE GEMM (1 launch for E uneven experts, 0 atomicAdd on D)
+// ----------------------------------------------------------------------------
+
+template <typename WLoader>
+struct GroupedDesc {
+    typename WLoader::Params wp;
+    const half * Y;
+    float      * D;
+    int          M;
+    int          N;
+    int          K;
+    int          ldy;
+    int          ldc;
+    int          tile_start; // inclusive prefix sum of tiles_m * tiles_n
+    int          tile_end;   // exclusive prefix sum of tiles_m * tiles_n
+};
+
+// Persistent grouped kernel: supports optional L2 atomic dynamic tile queue (tile_ctr != nullptr)
+// or zero-atomic strided persistent scheduling (tile_ctr == nullptr).
+template <typename WLoader, int BM, int BN, int BK, int THR, int K_FLUSH, int MIN_CTAS>
+__launch_bounds__(THR, MIN_CTAS)
+static __global__ void gemm_grouped_kernel(
+        const GroupedDesc<WLoader> * __restrict__ descs,
+        int n_groups,
+        int total_tiles,
+        int * __restrict__ tile_ctr) {
+    constexpr int NW         = THR >> 5;
+    constexpr int WARP_N     = BN / NW;
+    constexpr int TN         = WARP_N / 4;
+    constexpr int PAIRS      = WARP_N / 2;
+    constexpr int K_GRPS     = 32 / PAIRS;
+    constexpr int K_PER_LANE = BK / K_GRPS;
+    constexpr int TM         = BM / 8;
+    constexpr int TM2        = TM / 2;
+    constexpr int SW_STRIDE  = BM + 8;
+    constexpr int SW_STAGE   = BK * SW_STRIDE;
+    constexpr int TPC        = K_FLUSH / BK;
+
+    static_assert((BM * BK) / THR == 16, "tile geometry must stage 16 weights/thread");
+    static_assert(K_PER_LANE == 4 || K_PER_LANE == 8, "K_PER_LANE must be 4 or 8");
+
+    __shared__ alignas(16) half sW[2][BK][SW_STRIDE];
+    __shared__ int s_gtile;
+
+    const int tid     = threadIdx.x;
+    const int wid     = tid >> 5;
+    const int lane    = tid & 31;
+    const int lm      = lane & 7;
+    const int ln      = lane >> 3;
+    const int tm_base = lm * TM;
+    const int tn_base = wid * WARP_N + ln * TN;
+
+    const int w_r    = tid & (BM - 1);
+    const int w_h    = tid / BM;
+    const int y_pair = lane & (PAIRS - 1);
+    const int y_kgrp = lane / PAIRS;
+    const int y_col0 = wid * WARP_N + y_pair * 2;
+    const int y_k0   = y_kgrp * K_PER_LANE;
+
+    half * __restrict__ sW_rd_base = &sW[0][0][tm_base];
+    half * __restrict__ sW_wr_base = &sW[0][w_h * 16][w_r];
+
+    auto sync_cta = [&]() {
+        if constexpr (THR > 32) {
+            __syncthreads();
+        } else {
+            __syncwarp();
+        }
+    };
+
+    auto next_tile = [&](int & strided_id) -> int {
+        if (tile_ctr != nullptr) {
+            int gt = 0;
+            if constexpr (THR == 32) {
+                if (lane == 0) gt = atomicAdd(tile_ctr, 1);
+                return __shfl_sync(0xffffffffu, gt, 0);
+            } else {
+                if (tid == 0) s_gtile = atomicAdd(tile_ctr, 1);
+                __syncthreads();
+                return s_gtile;
+            }
+        }
+        const int gt = strided_id;
+        strided_id += gridDim.x;
+        return gt;
+    };
+
+    int strided_id = blockIdx.x;
+    int cur_g = 0;
+    while (true) {
+        const int gtile = next_tile(strided_id);
+        if (gtile >= total_tiles) break;
+
+        while (cur_g + 1 < n_groups && gtile >= descs[cur_g].tile_end) {
+            ++cur_g;
+        }
+        const GroupedDesc<WLoader> d = descs[cur_g];
+        const int local_tile = gtile - d.tile_start;
+        const int tiles_m    = (d.M + BM - 1) / BM;
+        const int blk_m      = (local_tile % tiles_m) * BM;
+        const int blk_n      = (local_tile / tiles_m) * BN;
+        const int n_kt       = d.K / BK;
+
+        WLoader wloader;
+        wloader.init(d.wp, blk_m + w_r, d.M, w_h * 16);
+
+        const bool y0_ok = (blk_n + y_col0 + 0 < d.N);
+        const bool y1_ok = (blk_n + y_col0 + 1 < d.N);
+        const half * Yp0 = y0_ok ? (d.Y + int64_t(blk_n + y_col0 + 0) * d.ldy + y_k0) : nullptr;
+        const half * Yp1 = y1_ok ? (d.Y + int64_t(blk_n + y_col0 + 1) * d.ldy + y_k0) : nullptr;
+
+        uint32_t h_acc[TM2][TN];
+        float    f_acc[TM][TN];
+#pragma unroll
+        for (int i = 0; i < TM2; ++i)
+#pragma unroll
+            for (int j = 0; j < TN; ++j)
+                h_acc[i][j] = 0u;
+#pragma unroll
+        for (int i = 0; i < TM; ++i)
+#pragma unroll
+            for (int j = 0; j < TN; ++j)
+                f_acc[i][j] = 0.0f;
+
+        uint32_t y_reg[K_PER_LANE];
+        using YVec = typename std::conditional<K_PER_LANE == 8, uint4, uint2>::type;
+        YVec yr0_pf, yr1_pf;
+        if constexpr (K_PER_LANE == 8) {
+            yr0_pf = make_uint4(0u, 0u, 0u, 0u);
+            yr1_pf = make_uint4(0u, 0u, 0u, 0u);
+        } else {
+            yr0_pf = make_uint2(0u, 0u);
+            yr1_pf = make_uint2(0u, 0u);
+        }
+
+        auto pf_y_adv = [&]() {
+            if (y0_ok) { yr0_pf = __ldg(reinterpret_cast<const YVec *>(Yp0)); Yp0 += BK; }
+            if (y1_ok) { yr1_pf = __ldg(reinterpret_cast<const YVec *>(Yp1)); Yp1 += BK; }
+        };
+        auto commit_y = [&]() {
+            if constexpr (K_PER_LANE == 8) pack_pair_k8(yr0_pf, yr1_pf, y_reg);
+            else                           pack_pair_k4(yr0_pf, yr1_pf, y_reg);
+        };
+
+        wloader.load_and_advance(BK);
+        pf_y_adv();
+        wloader.store<SW_STRIDE>(sW_wr_base);
+        commit_y();
+        sync_cta();
+
+        int st_off = 0;
+        int fc = 0;
+        for (int kt = 0; kt + 1 < n_kt; ++kt) {
+            wloader.load_and_advance(BK);
+            pf_y_adv();
+            mma_k_tile_ptr<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(sW_rd_base + st_off, ln, y_reg, h_acc);
+            if (++fc == TPC) {
+                flush_f32_unscaled<TN, TM2>(h_acc, f_acc);
+                fc = 0;
+            }
+            st_off ^= SW_STAGE;
+            wloader.store<SW_STRIDE>(sW_wr_base + st_off);
+            commit_y();
+            sync_cta();
+        }
+        mma_k_tile_ptr<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(sW_rd_base + st_off, ln, y_reg, h_acc);
+        flush_f32_unscaled<TN, TM2>(h_acc, f_acc);
+
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int col = blk_n + tn_base + j;
+            if (col < d.N) {
+#pragma unroll
+                for (int i = 0; i < TM; ++i) {
+                    const int row = blk_m + tm_base + i;
+                    if (row < d.M) {
+                        d.D[int64_t(col) * d.ldc + row] = f_acc[i][j];
+                    }
+                }
+            }
+        }
+        sync_cta();
+    }
+}
+
+// Host helper to compute tile_start/tile_end prefix sums for GroupedDesc array.
+template <int BM, int BN, typename WLoader>
+inline int prepare_grouped_descs(GroupedDesc<WLoader> * h_descs, int n_groups) {
+    int acc = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        const int tm = (h_descs[g].M + BM - 1) / BM;
+        const int tn = (h_descs[g].N + BN - 1) / BN;
+        h_descs[g].tile_start = acc;
+        acc += tm * tn;
+        h_descs[g].tile_end = acc;
+    }
+    return acc;
+}
+
+// Persistent Grouped-MoE launcher (default tile: 64x32 BK=16 THR=64 MIN_CTAS=6; or 32x16 1-warp).
+// If d_tile_ctr != nullptr, resets it to 0 and uses dynamic L2 atomic tile queue; else strided persistent.
+template <typename WLoader, int BM = 64, int BN = 32, int K_FLUSH = 256>
+inline cudaError_t gemm_grouped(
+        const GroupedDesc<WLoader> * d_descs,
+        int n_groups,
+        int total_tiles,
+        int * d_tile_ctr = nullptr,
+        int num_sms = 56,
+        cudaStream_t stream = 0) {
+    static_assert((BM == 64 && BN == 32) || (BM == 32 && BN == 16),
+                  "gemm_grouped supports 64x32 (THR=64) or 32x16 (THR=32, 1-warp)");
+    constexpr int BK       = 16;
+    constexpr int THR      = (BM == 64) ? 64 : 32;
+    constexpr int MIN_CTAS = (BM == 64) ? 6  : 12;
+    if (total_tiles <= 0 || n_groups <= 0) return cudaSuccess;
+    if (d_tile_ctr != nullptr) {
+        cudaError_t err = cudaMemsetAsync(d_tile_ctr, 0, sizeof(int), stream);
+        if (err != cudaSuccess) return err;
+    }
+    const int max_ctas = num_sms * MIN_CTAS;
+    const int grid = (total_tiles < max_ctas) ? total_tiles : max_ctas;
+    gemm_grouped_kernel<WLoader, BM, BN, BK, THR, K_FLUSH, MIN_CTAS><<<grid, THR, 0, stream>>>(
+        d_descs, n_groups, total_tiles, d_tile_ctr);
+    return cudaGetLastError();
+}
+
 } // namespace reg_y
