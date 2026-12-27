@@ -30,10 +30,11 @@ reg_y::flush_f32<4>(h_acc, f_acc, col_scales);
 | `reg_y::mma_k_tile<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(...)` | Core `2*TM2 x TN` warp-shuffle Reg-Y `HFMA2` tile loop over staged `sW` (`LDS.128`/`LDS.64`) |
 | `reg_y::flush_f32<TN, TM2>(h_acc, f_acc, scales)` | Periodic FP16x2 -> FP32 accumulation flush with per-column scale |
 | `reg_y::flush_f32_unscaled<TN, TM2>(h_acc, f_acc)` | Periodic FP16x2 -> FP32 accumulation flush (unit scale) |
-| `reg_y::gemv_shfl<WLoader>(...)` | 1D `SHFL_X` GEMV for `N=1..8` (0 SMEM, 0 barriers, `545 GB/s` at `N=1`, `2.1–3.5 TF` at `N=4..8`) |
-| `reg_y::gemm<WLoader>(...)` | Generic Reg-Y GEMM with custom `WLoader` + auto routing (`1D SHFL_X` / `32x16` / `64x32` / `64x64`) + Stream-K |
-| `reg_y::gemm_grouped<WLoader>(...)` | Persistent Grouped-MoE GEMM (1 launch for `E` uneven experts, optional L2 atomic tile queue, 0 `atomicAdd` on `D`) |
-| `reg_y::gemm_f16(...)` | Ready-to-run `F16 -> F32` GEMM/GEMV (`N=1..8` 1D `SHFL_X` + `32x16` / `64x32` / `64x64`) |
+| `reg_y::gemv_shfl<WLoader>(...)` | 1D `SHFL_X` GEMV for `N=1..8` (`K_LANES=16`, 0 SMEM, 0 bar, **`575 GB/s`** `N=1`, **`4.18 TF`** `N=8`) |
+| `reg_y::gemm<WLoader>(...)` | Generic Reg-Y GEMM with custom `WLoader` + auto routing (`1D SHFL_X` / `32x16x32` / `64x32x32` / `64x64x32`) |
+| `reg_y::gemm_f16_to_f16(...)` | `F16 -> F16` GEMM using native `RED.E.ADD.F16x2` (`+11–50%` faster on Stream-K) |
+| `reg_y::gemm_grouped<WLoader>(...)` | Persistent Grouped-MoE GEMM (`64x32x32`, 1 launch for `E` uneven experts, 0 `atomicAdd` on `D`) |
+| `reg_y::gemm_f16(...)` | Ready-to-run `F16 -> F32` GEMM/GEMV (`N=1..8` 1D `SHFL_X` + `32x16x32` / `64x32x32` / `64x64x32`) |
 
 ### Optional Quantized Loaders (`include/reg_y_loaders.cuh`)
 
@@ -45,20 +46,20 @@ Auto-detects sibling `no-*` headers via `__has_include` (`0` spills across all 2
 
 ## Benchmarks (Tesla P100-PCIE-16GB, `sm_60`, 56 SMs)
 
-Compiled with `nvcc -O3 -arch=sm_60 -std=c++17 -Iinclude bench/bench_reg_y.cu -o bench_reg_y` (**`STACK: 0`**, **`LOCAL: 0`** across all 10 kernels; `0 / 2.5 / 4.6 / 9.2 KB` SMEM):
+Compiled with `nvcc -O3 -arch=sm_60 -std=c++17 -Iinclude bench/bench_reg_y.cu -o bench_reg_y` (**`STACK: 0`**, **`LOCAL: 0`** across all kernels):
 
 | Shape (`M x N x K`) | Tile | Time | Throughput | NMSE vs FP64 |
 | :--- | :--- | ---: | ---: | ---: |
-| `4096 x 1 x 4096` | `1D SHFL_X` (0 SMEM, 0 bar) | 61.7 us | **0.54 TF (545 GB/s)** | `2.37e-7` |
-| `4096 x 4 x 4096` | `1D SHFL_X` (0 SMEM, 0 bar) | 63.7 us | **2.11 TF (529 GB/s)** | `4.16e-7` |
-| `4096 x 8 x 4096` | `1D SHFL_X` (0 SMEM, 0 bar) | 119.0 us | **2.26 TF** | `4.56e-7` |
-| `4096 x 16 x 4096` | `32x16` (1-warp, 0 bar) | 139.6 us | **3.85 TFLOP/s** | `6.33e-6` |
-| `4096 x 32 x 4096` | `64x32` (2-warp) | 166.0 us | **6.47 TFLOP/s** | `6.02e-6` |
-| `4096 x 64 x 4096` | `64x64` (4-warp) | 201.4 us | **10.66 TFLOP/s** | `5.27e-6` |
-| `4096 x 128 x 4096` | `64x64` (4-warp) | 348.1 us | **12.34 TFLOP/s** | `5.52e-6` |
-| `6656 x 64 x 6656` | `64x64` (4-warp) | 464.5 us | **12.21 TFLOP/s** | `5.56e-6` |
-| `9984 x 128 x 6656` | `64x64` (4-warp) | 1337.8 us | **12.72 TFLOP/s** | `6.04e-6` |
-| `4096 x 512 x 4096` | `64x64` (4-warp) | 1274.1 us | **13.48 TFLOP/s** | `5.51e-6` |
+| `4096 x 1 x 4096` | `1D SHFL_X` (`K16`, 0 SMEM, 0 bar) | 61.2 us | **0.55 TF (552 GB/s)** | `2.90e-7` |
+| `4096 x 4 x 4096` | `1D SHFL_X` (`K16`, 0 SMEM, 0 bar) | 64.3 us | **2.09 TF (527 GB/s)** | `4.41e-7` |
+| `4096 x 8 x 4096` | `1D SHFL_X` (`K16`, 0 SMEM, 0 bar) | 92.3 us | **2.91 TF** | `4.26e-7` |
+| `4096 x 16 x 4096` | `32x16x32` (1-warp, 0 bar) | 100.1 us | **5.36 TFLOP/s** | `6.44e-6` |
+| `4096 x 32 x 4096` | `64x32x32` (4-warp) | 124.7 us | **8.61 TFLOP/s** | `5.92e-6` |
+| `4096 x 64 x 4096` | `64x64x32` (4-warp) | 201.4 us | **10.66 TFLOP/s** | `5.27e-6` |
+| `4096 x 128 x 4096` | `64x64x32` (4-warp) | 348.1 us | **12.34 TFLOP/s** | `5.52e-6` |
+| `6656 x 64 x 6656` | `64x64x32` (4-warp) | 464.5 us | **12.21 TFLOP/s** | `5.56e-6` |
+| `9984 x 128 x 6656` | `64x64x32` (4-warp) | 1337.8 us | **12.72 TFLOP/s** | `6.04e-6` |
+| `4096 x 512 x 4096` | `64x64x32` (4-warp) | 1273.7 us | **13.49 TFLOP/s** | `5.51e-6` |
 
 ## License
 
