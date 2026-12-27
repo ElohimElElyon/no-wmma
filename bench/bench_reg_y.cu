@@ -85,6 +85,8 @@ int main() {
     check_cuda(cudaGetDeviceProperties(&prop, 0), "get props");
     std::printf("Device: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
 
+    run_case(4096,  16, 4096, prop.multiProcessorCount);
+    run_case(4096,  32, 4096, prop.multiProcessorCount);
     run_case(4096,  64, 4096, prop.multiProcessorCount);
     run_case(4096, 128, 4096, prop.multiProcessorCount);
     run_case(6656,  64, 6656, prop.multiProcessorCount);
