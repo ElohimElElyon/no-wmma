@@ -75,23 +75,31 @@ static __device__ __forceinline__ void mma_k_tile(
         uint32_t h_acc[4][TN]) {
     constexpr int TN2 = TN / 2;
     uint4 wr[2];
+    uint32_t yp[2][TN2];
     wr[0] = *reinterpret_cast<const uint4 *>(&sW_st[0][tm_base]);
+#pragma unroll
+    for (int p = 0; p < TN2; ++p) {
+        yp[0][p] = __shfl_sync(0xffffffffu, y_reg[0], ln * TN2 + p);
+    }
 #pragma unroll
     for (int k = 0; k < BK; ++k) {
         const int sc = k & 1;
         const int sn = sc ^ 1;
         if (k + 1 < BK) {
             wr[sn] = *reinterpret_cast<const uint4 *>(&sW_st[k + 1][tm_base]);
+            const uint32_t y_next = y_reg[(k + 1) & (K_PER_LANE - 1)];
+            const int kg_next = (k + 1) / K_PER_LANE;
+#pragma unroll
+            for (int p = 0; p < TN2; ++p) {
+                yp[sn][p] = __shfl_sync(0xffffffffu, y_next, kg_next * PAIRS + ln * TN2 + p);
+            }
         }
         const uint32_t wv[4] = { wr[sc].x, wr[sc].y, wr[sc].z, wr[sc].w };
-        const uint32_t y_src = y_reg[k & (K_PER_LANE - 1)];
-        const int kg = k / K_PER_LANE;
 #pragma unroll
         for (int p = 0; p < TN2; ++p) {
-            const uint32_t yp = __shfl_sync(0xffffffffu, y_src, kg * PAIRS + ln * TN2 + p);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                hfma2_h0h1(h_acc[i][p * 2 + 0], h_acc[i][p * 2 + 1], wv[i], yp);
+                hfma2_h0h1(h_acc[i][p * 2 + 0], h_acc[i][p * 2 + 1], wv[i], yp[sc][p]);
             }
         }
     }
@@ -257,23 +265,24 @@ static __global__ void gemm_f16_kernel(
         commit_y();
         __syncthreads();
 
-        for (int kt = kt_start; kt < kt_end; ++kt) {
-            const int st  = (kt - kt_start) & 1;
-            const int nst = st ^ 1;
-            if (kt + 1 < kt_end) {
-                load_w(kt + 1);
-                pf_y(kt + 1);
-            }
+        int st = 0;
+        int fc = 0;
+        for (int kt = kt_start; kt + 1 < kt_end; ++kt) {
+            load_w(kt + 1);
+            pf_y(kt + 1);
             mma_k_tile<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE>(sW[st], tm_base, ln, y_reg, h_acc);
-            if ((kt % TPC) == (TPC - 1) || kt + 1 == kt_end) {
+            if (++fc == TPC) {
                 flush_f32_unscaled<TN>(h_acc, f_acc);
+                fc = 0;
             }
-            if (kt + 1 < kt_end) {
-                store_w(nst);
-                commit_y();
-                __syncthreads();
-            }
+            const int nst = st ^ 1;
+            store_w(nst);
+            commit_y();
+            __syncthreads();
+            st = nst;
         }
+        mma_k_tile<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE>(sW[st], tm_base, ln, y_reg, h_acc);
+        flush_f32_unscaled<TN>(h_acc, f_acc);
 
 #pragma unroll
         for (int j = 0; j < TN; ++j) {
@@ -310,9 +319,12 @@ inline cudaError_t gemm_f16(
     const int tiles_m = (M + 63) / 64;
     const int tiles_n = (N + 63) / 64;
     const int total_tiles = tiles_m * tiles_n;
-    const bool use_sk = (total_tiles < num_sms * 4) && (K >= 256);
+    const int n_ctas = num_sms * 4;
+    const int rem = total_tiles % n_ctas;
+    const int waves = (total_tiles + n_ctas - 1) / n_ctas;
+    // Use Stream-K whenever wave quantization wastes > 8% of SM slots (e.g. 1..7 partial waves).
+    const bool use_sk = (K >= 256) && (total_tiles < n_ctas || (rem != 0 && total_tiles * 100 < waves * n_ctas * 92));
     if (use_sk) {
-        const int n_ctas = num_sms * 4;
         cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(float), stream);
         if (err != cudaSuccess) return err;
         gemm_f16_kernel<64, 256, true, 4><<<n_ctas, 128, 0, stream>>>(W, Y, D, M, N, K, ldw, ldy, ldc, n_ctas);

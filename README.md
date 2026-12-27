@@ -31,15 +31,15 @@ reg_y::flush_f32<4>(h_acc, f_acc, col_scales);
 
 ## Benchmarks (Tesla P100-PCIE-16GB, `sm_60`, 56 SMs)
 
-Compiled with `nvcc -O3 -arch=sm_60 -Iinclude bench/bench_reg_y.cu -o bench_reg_y` (`REG: 112-122`, **`STACK: 0`**, **`LOCAL: 0`**, `9216 B` SMEM, `1024` `HFMA2 .H0_H0/.H1_H1` SASS ops):
+Compiled with `nvcc -O3 -arch=sm_60 -Iinclude bench/bench_reg_y.cu -o bench_reg_y` (`REG: 112-120`, **`STACK: 0`**, **`LOCAL: 0`**, `9216 B` SMEM, `1024` `HFMA2 .H0_H0/.H1_H1` SASS ops):
 
 | Shape (`M x N x K`) | Time | Throughput | NMSE vs FP64 |
 | :--- | ---: | ---: | ---: |
-| `4096 x 64 x 4096` | 229.6 us | **9.35 TFLOP/s** | `4.91e-6` |
-| `4096 x 128 x 4096` | 393.4 us | **10.92 TFLOP/s** | `5.32e-6` |
-| `6656 x 64 x 6656` | 502.7 us | **11.28 TFLOP/s** | `5.31e-6` |
-| `9984 x 128 x 6656` | 1551.8 us | **10.96 TFLOP/s** | `6.14e-6` |
-| `4096 x 512 x 4096` | 1408.0 us | **12.20 TFLOP/s** | `6.02e-6` |
+| `4096 x 64 x 4096` | 211.3 us | **10.16 TFLOP/s** | `5.27e-6` |
+| `4096 x 128 x 4096` | 360.6 us | **11.91 TFLOP/s** | `5.52e-6` |
+| `6656 x 64 x 6656` | 472.1 us | **12.01 TFLOP/s** | `5.56e-6` |
+| `9984 x 128 x 6656` | 1347.1 us | **12.63 TFLOP/s** | `6.04e-6` |
+| `4096 x 512 x 4096` | 1316.1 us | **13.05 TFLOP/s** | `5.51e-6` |
 
 ## License
 
