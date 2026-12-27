@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <type_traits>
 
 // reg-y: Register-resident Y (Reg-Y) HFMA2 tile micro-kernel for GP100 (sm_60)
 // and other SIMT FP16x2 GPUs without Tensor Cores.
@@ -37,12 +38,8 @@ static __device__ __forceinline__ void hfma2_h0h1(
 #else
     const half2 w  = *reinterpret_cast<const half2 *>(&w_m2);
     const half2 y  = *reinterpret_cast<const half2 *>(&y_n2);
-    const half2 y0 = __low2half2(y);
-    const half2 y1 = __high2half2(y);
-    half2 a0 = *reinterpret_cast<const half2 *>(&c0);
-    half2 a1 = *reinterpret_cast<const half2 *>(&c1);
-    a0 = __hfma2(w, y0, a0);
-    a1 = __hfma2(w, y1, a1);
+    half2 a0 = __hfma2(w, __low2half2(y),  *reinterpret_cast<const half2 *>(&c0));
+    half2 a1 = __hfma2(w, __high2half2(y), *reinterpret_cast<const half2 *>(&c1));
     c0 = *reinterpret_cast<const uint32_t *>(&a0);
     c1 = *reinterpret_cast<const uint32_t *>(&a1);
 #endif
@@ -69,18 +66,13 @@ static __device__ __forceinline__ void pack_pair_k4(
     out[3] = __byte_perm(y0.y, y1.y, 0x7632);
 }
 
-// Core Reg-Y K-tile MMA:
-//   - sW_st: [BK][BM + 8] staged weights (conflict-free uint4 LDS.128 for TM2=4, uint2 LDS.64 for TM2=2)
+// Core Reg-Y K-tile MMA (pre-offset pointer form: sW_rd_ptr = &sW[st][0][tm_base]):
+//   - conflict-free uint4 LDS.128 for TM2=4 (BM=64) or uint2 LDS.64 for TM2=2 (BM=32)
 //   - y_reg: [K_PER_LANE] register-resident Y pairs owned by this lane
 //   - h_acc: [TM2][TN] FP16x2 accumulators (2*TM2 rows x TN columns per thread)
-//   - Lane mapping inside each 32-thread warp:
-//       lm = lane & 7 (8 row-groups of 2*TM2 rows = BM)
-//       ln = lane >> 3 (4 col-groups of TN cols = WARP_N)
-//       y_pair = lane & (PAIRS - 1), y_kgrp = lane / PAIRS
 template <int BK, int TN, int PAIRS, int K_PER_LANE, int SW_STRIDE, int TM2 = 4>
-static __device__ __forceinline__ void mma_k_tile(
-        const half (* __restrict__ sW_st)[SW_STRIDE],
-        int tm_base,
+static __device__ __forceinline__ void mma_k_tile_ptr(
+        const half * __restrict__ sW_rd_ptr,
         int ln,
         const uint32_t * __restrict__ y_reg,
         uint32_t h_acc[TM2][TN]) {
@@ -89,7 +81,7 @@ static __device__ __forceinline__ void mma_k_tile(
     using WFrag = typename std::conditional<TM2 == 4, uint4, uint2>::type;
     WFrag wr[2];
     uint32_t yp[2][TN2];
-    wr[0] = *reinterpret_cast<const WFrag *>(&sW_st[0][tm_base]);
+    wr[0] = *reinterpret_cast<const WFrag *>(sW_rd_ptr);
 #pragma unroll
     for (int p = 0; p < TN2; ++p) {
         yp[0][p] = __shfl_sync(0xffffffffu, y_reg[0], ln * TN2 + p);
@@ -99,7 +91,7 @@ static __device__ __forceinline__ void mma_k_tile(
         const int sc = k & 1;
         const int sn = sc ^ 1;
         if (k + 1 < BK) {
-            wr[sn] = *reinterpret_cast<const WFrag *>(&sW_st[k + 1][tm_base]);
+            wr[sn] = *reinterpret_cast<const WFrag *>(sW_rd_ptr + (k + 1) * SW_STRIDE);
             const uint32_t y_next = y_reg[(k + 1) & (K_PER_LANE - 1)];
             const int kg_next = (k + 1) / K_PER_LANE;
 #pragma unroll
@@ -121,6 +113,17 @@ static __device__ __forceinline__ void mma_k_tile(
             }
         }
     }
+}
+
+// 2D-array convenience wrapper around mma_k_tile_ptr.
+template <int BK, int TN, int PAIRS, int K_PER_LANE, int SW_STRIDE, int TM2 = 4>
+static __device__ __forceinline__ void mma_k_tile(
+        const half (* __restrict__ sW_st)[SW_STRIDE],
+        int tm_base,
+        int ln,
+        const uint32_t * __restrict__ y_reg,
+        uint32_t h_acc[TM2][TN]) {
+    mma_k_tile_ptr<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(&sW_st[0][tm_base], ln, y_reg, h_acc);
 }
 
 // Flush FP16x2 tile accumulators into FP32 with optional per-column scale and zero h_acc.
@@ -161,43 +164,44 @@ static __device__ __forceinline__ void flush_f32_unscaled(
 // Default 16-half/thread WLoader for row-major FP16 weights W[M, K] (ldw multiple of 8).
 // Custom quantized formats (no-fp4, no-fp8, no-bf16, no-int) implement the same 3-method interface:
 //   struct MyWLoader {
-//       struct Params { ... }; // passed by value to reg_y::gemm<MyWLoader>
-//       __device__ void init(const Params & p, int row, int M);
-//       __device__ void load(int k0); // prefetch 16 weights starting at K = k0 into registers
+//       struct Params { ... };
+//       __device__ void init(const Params & p, int row, int M, int k0); // pre-zeros regs once
+//       __device__ void load_and_advance(int bk); // prefetch 16 weights & advance by bk
 //       template <int SW_STRIDE>
-//       __device__ void store(half (* __restrict__ sW_st)[SW_STRIDE], int k_off, int w_r) const;
+//       __device__ void store(half * __restrict__ sW_wr_ptr) const; // write [0..15]*SW_STRIDE
 //   };
 struct Fp16WLoader {
     struct Params {
         const half * W;
         int          ldw;
     };
-    const uint4 * row_ptr;
+    const uint4 * cur_ptr;
+    bool          valid;
     uint4         q0, q1;
 
-    __device__ __forceinline__ void init(const Params & p, int row, int M) {
-        row_ptr = (row < M) ? reinterpret_cast<const uint4 *>(p.W + int64_t(row) * p.ldw) : nullptr;
+    __device__ __forceinline__ void init(const Params & p, int row, int M, int k0) {
+        valid   = (row < M);
+        cur_ptr = valid ? reinterpret_cast<const uint4 *>(p.W + int64_t(row) * p.ldw + k0) : nullptr;
+        q0      = make_uint4(0u, 0u, 0u, 0u);
+        q1      = make_uint4(0u, 0u, 0u, 0u);
     }
 
-    __device__ __forceinline__ void load(int k0) {
-        if (row_ptr) {
-            const int v = k0 >> 3; // 8 halves per uint4
-            q0 = __ldg(row_ptr + v + 0);
-            q1 = __ldg(row_ptr + v + 1);
-        } else {
-            q0 = make_uint4(0u, 0u, 0u, 0u);
-            q1 = make_uint4(0u, 0u, 0u, 0u);
+    __device__ __forceinline__ void load_and_advance(int bk) {
+        if (valid) {
+            q0 = __ldg(cur_ptr + 0);
+            q1 = __ldg(cur_ptr + 1);
+            cur_ptr += (bk >> 3); // 8 halves per uint4
         }
     }
 
     template <int SW_STRIDE>
-    __device__ __forceinline__ void store(half (* __restrict__ sW_st)[SW_STRIDE], int k_off, int w_r) const {
+    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
         const half * hp0 = reinterpret_cast<const half *>(&q0);
         const half * hp1 = reinterpret_cast<const half *>(&q1);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            sW_st[k_off + 0 + i][w_r] = hp0[i];
-            sW_st[k_off + 8 + i][w_r] = hp1[i];
+            sW_wr_ptr[(0 + i) * SW_STRIDE] = hp0[i];
+            sW_wr_ptr[(8 + i) * SW_STRIDE] = hp1[i];
         }
     }
 };
@@ -225,6 +229,7 @@ static __global__ void gemm_kernel(
     constexpr int TM         = BM / 8;         // 8 for BM=64, 4 for BM=32
     constexpr int TM2        = TM / 2;         // 4 for BM=64, 2 for BM=32
     constexpr int SW_STRIDE  = BM + 8;
+    constexpr int SW_STAGE   = BK * SW_STRIDE; // half elements per SMEM double-buffer stage
     constexpr int TPC        = K_FLUSH / BK;
 
     static_assert((BM * BK) / THR == 16, "tile geometry must stage 16 weights per thread per K-tile");
@@ -247,6 +252,10 @@ static __global__ void gemm_kernel(
     const int y_kgrp = lane / PAIRS;
     const int y_col0 = wid * WARP_N + y_pair * 2;
     const int y_k0   = y_kgrp * K_PER_LANE;
+
+    // Precompute SMEM stage-0 read/write pointers; toggle stage via XOR (eliminates 6 XMAD/iter).
+    half * __restrict__ sW_rd_base = &sW[0][0][tm_base];
+    half * __restrict__ sW_wr_base = &sW[0][w_h * 16][w_r];
 
     const int tiles_m    = (M + BM - 1) / BM;
     const int tiles_n    = (N + BN - 1) / BN;
@@ -281,10 +290,12 @@ static __global__ void gemm_kernel(
         const int blk_n    = (tile_id / tiles_m) * BN;
 
         WLoader wloader;
-        wloader.init(wp, blk_m + w_r, M);
+        wloader.init(wp, blk_m + w_r, M, kt_start * BK + w_h * 16);
 
-        const half * Yp0 = (blk_n + y_col0 + 0 < N) ? (Y + int64_t(blk_n + y_col0 + 0) * ldy + y_k0) : nullptr;
-        const half * Yp1 = (blk_n + y_col0 + 1 < N) ? (Y + int64_t(blk_n + y_col0 + 1) * ldy + y_k0) : nullptr;
+        const bool y0_ok = (blk_n + y_col0 + 0 < N);
+        const bool y1_ok = (blk_n + y_col0 + 1 < N);
+        const half * Yp0 = y0_ok ? (Y + int64_t(blk_n + y_col0 + 0) * ldy + kt_start * BK + y_k0) : nullptr;
+        const half * Yp1 = y1_ok ? (Y + int64_t(blk_n + y_col0 + 1) * ldy + kt_start * BK + y_k0) : nullptr;
 
         uint32_t h_acc[TM2][TN];
         float    f_acc[TM][TN];
@@ -302,16 +313,17 @@ static __global__ void gemm_kernel(
         uint32_t y_reg[K_PER_LANE];
         using YVec = typename std::conditional<K_PER_LANE == 8, uint4, uint2>::type;
         YVec yr0_pf, yr1_pf;
+        if constexpr (K_PER_LANE == 8) {
+            yr0_pf = make_uint4(0u, 0u, 0u, 0u);
+            yr1_pf = make_uint4(0u, 0u, 0u, 0u);
+        } else {
+            yr0_pf = make_uint2(0u, 0u);
+            yr1_pf = make_uint2(0u, 0u);
+        }
 
-        auto pf_y = [&](int kt) {
-            const int koff = kt * BK;
-            if constexpr (K_PER_LANE == 8) {
-                yr0_pf = Yp0 ? __ldg(reinterpret_cast<const uint4 *>(Yp0 + koff)) : make_uint4(0u, 0u, 0u, 0u);
-                yr1_pf = Yp1 ? __ldg(reinterpret_cast<const uint4 *>(Yp1 + koff)) : make_uint4(0u, 0u, 0u, 0u);
-            } else {
-                yr0_pf = Yp0 ? __ldg(reinterpret_cast<const uint2 *>(Yp0 + koff)) : make_uint2(0u, 0u);
-                yr1_pf = Yp1 ? __ldg(reinterpret_cast<const uint2 *>(Yp1 + koff)) : make_uint2(0u, 0u);
-            }
+        auto pf_y_adv = [&]() {
+            if (y0_ok) { yr0_pf = __ldg(reinterpret_cast<const YVec *>(Yp0)); Yp0 += BK; }
+            if (y1_ok) { yr1_pf = __ldg(reinterpret_cast<const YVec *>(Yp1)); Yp1 += BK; }
         };
         auto commit_y = [&]() {
             if constexpr (K_PER_LANE == 8) {
@@ -321,29 +333,28 @@ static __global__ void gemm_kernel(
             }
         };
 
-        wloader.load(kt_start * BK + w_h * 16);
-        pf_y(kt_start);
-        wloader.store(sW[0], w_h * 16, w_r);
+        wloader.load_and_advance(BK);
+        pf_y_adv();
+        wloader.store<SW_STRIDE>(sW_wr_base);
         commit_y();
         sync_cta();
 
-        int st = 0;
+        int st_off = 0;
         int fc = 0;
         for (int kt = kt_start; kt + 1 < kt_end; ++kt) {
-            wloader.load((kt + 1) * BK + w_h * 16);
-            pf_y(kt + 1);
-            mma_k_tile<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(sW[st], tm_base, ln, y_reg, h_acc);
+            wloader.load_and_advance(BK);
+            pf_y_adv();
+            mma_k_tile_ptr<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(sW_rd_base + st_off, ln, y_reg, h_acc);
             if (++fc == TPC) {
                 flush_f32_unscaled<TN, TM2>(h_acc, f_acc);
                 fc = 0;
             }
-            const int nst = st ^ 1;
-            wloader.store(sW[nst], w_h * 16, w_r);
+            st_off ^= SW_STAGE;
+            wloader.store<SW_STRIDE>(sW_wr_base + st_off);
             commit_y();
             sync_cta();
-            st = nst;
         }
-        mma_k_tile<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(sW[st], tm_base, ln, y_reg, h_acc);
+        mma_k_tile_ptr<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(sW_rd_base + st_off, ln, y_reg, h_acc);
         flush_f32_unscaled<TN, TM2>(h_acc, f_acc);
 
 #pragma unroll
