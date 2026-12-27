@@ -204,7 +204,186 @@ struct Fp16WLoader {
             sW_wr_ptr[(8 + i) * SW_STRIDE] = hp1[i];
         }
     }
+
+    __device__ __forceinline__ void unpack_h2(half2 out[8]) const {
+        const half2 * p0 = reinterpret_cast<const half2 *>(&q0);
+        const half2 * p1 = reinterpret_cast<const half2 *>(&q1);
+        out[0] = p0[0]; out[1] = p0[1]; out[2] = p0[2]; out[3] = p0[3];
+        out[4] = p1[0]; out[5] = p1[1]; out[6] = p1[2]; out[7] = p1[3];
+    }
 };
+
+namespace detail {
+template <typename T, typename = void>
+struct has_unpack_h2 : std::false_type {};
+template <typename T>
+struct has_unpack_h2<T, std::void_t<decltype(std::declval<const T &>().unpack_h2(std::declval<half2(&)[8]>()))>>
+    : std::true_type {};
+} // namespace detail
+
+// 1D Register-Y (SHFL_X) GEMV kernel for decode / MTP (N = 1..8, K multiple of 256):
+//   - ZERO SMEM, ZERO __syncthreads, ZERO atomicAdd, ZERO cudaMemset, ZERO spills.
+//   - 2 warps/CTA (64 thr), K_LANES=8 (4 row-groups/warp), BK_SUPER=256 (1x LDG.128/lane for Y).
+//   - SHFL.IDX broadcast of Y is hoisted outside r=0..R_ROWS-1 (full HFMA2||SHFL dual-issue).
+//   - Branch-free K-loop (clamped Y pointers) with periodic FP16 -> FP32 flush every 256 K-elems.
+template <typename WLoader, int BN, int R_ROWS, int WARPS = 2>
+__launch_bounds__(WARPS * 32, 8)
+static __global__ void gemv_shfl_kernel(
+        typename WLoader::Params wp,
+        const half * __restrict__ Y,
+        float      * __restrict__ D,
+        int M, int N, int K,
+        int ldy, int ldc) {
+    constexpr int K_LANES  = 8;
+    constexpr int M_GROUPS = 32 / K_LANES; // 4
+    constexpr int BK_SUPER = 256;          // 32 lanes * 8 halves (1 uint4)
+    constexpr bool DUAL_ACC = (BN * R_ROWS <= 4);
+
+    const int tid    = threadIdx.x;
+    const int wid    = tid >> 5;
+    const int lane   = tid & 31;
+    const int lane_m = lane >> 3;          // 0..3
+    const int lane_k = lane & 7;           // 0..7
+    const int row0   = ((blockIdx.x * WARPS + wid) * M_GROUPS + lane_m) * R_ROWS;
+
+    if ((((blockIdx.x * WARPS + wid) * M_GROUPS) * R_ROWS) >= M) return;
+
+    WLoader wl[R_ROWS];
+#pragma unroll
+    for (int r = 0; r < R_ROWS; ++r) {
+        wl[r].init(wp, row0 + r, M, lane_k * 32);
+    }
+
+    const half * Yp[BN];
+#pragma unroll
+    for (int j = 0; j < BN; ++j) {
+        const int col = (j < N) ? j : (N - 1);
+        Yp[j] = Y + int64_t(col) * ldy + lane * 8;
+    }
+
+    float f_acc[R_ROWS][BN];
+#pragma unroll
+    for (int r = 0; r < R_ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < BN; ++j)
+            f_acc[r][j] = 0.0f;
+
+    const int n_super = K / BK_SUPER;
+    for (int sb = 0; sb < n_super; ++sb) {
+        uint4 rf_y[BN];
+#pragma unroll
+        for (int j = 0; j < BN; ++j) {
+            rf_y[j] = __ldg(reinterpret_cast<const uint4 *>(Yp[j]));
+            Yp[j] += BK_SUPER;
+        }
+
+        half2 h0[R_ROWS][BN];
+        half2 h1[DUAL_ACC ? R_ROWS : 1][DUAL_ACC ? BN : 1];
+
+#pragma unroll
+        for (int sh = 0; sh < 2; ++sh) {
+            const int step = (sh == 0) ? 16 : (BK_SUPER - 16);
+            half2 w[R_ROWS][8];
+#pragma unroll
+            for (int r = 0; r < R_ROWS; ++r) {
+                wl[r].load_and_advance(step);
+                wl[r].unpack_h2(w[r]);
+            }
+
+            const int src0 = lane_k * 4 + sh * 2;
+            const int src1 = src0 + 1;
+#pragma unroll
+            for (int j = 0; j < BN; ++j) {
+                uint4 yq0, yq1;
+                yq0.x = __shfl_sync(0xffffffffu, rf_y[j].x, src0);
+                yq0.y = __shfl_sync(0xffffffffu, rf_y[j].y, src0);
+                yq0.z = __shfl_sync(0xffffffffu, rf_y[j].z, src0);
+                yq0.w = __shfl_sync(0xffffffffu, rf_y[j].w, src0);
+                const half2 * yh0 = reinterpret_cast<const half2 *>(&yq0);
+
+                yq1.x = __shfl_sync(0xffffffffu, rf_y[j].x, src1);
+                yq1.y = __shfl_sync(0xffffffffu, rf_y[j].y, src1);
+                yq1.z = __shfl_sync(0xffffffffu, rf_y[j].z, src1);
+                yq1.w = __shfl_sync(0xffffffffu, rf_y[j].w, src1);
+                const half2 * yh1 = reinterpret_cast<const half2 *>(&yq1);
+
+#pragma unroll
+                for (int r = 0; r < R_ROWS; ++r) {
+                    if constexpr (DUAL_ACC) {
+                        if (sh == 0) {
+                            h0[r][j] = __hmul2(w[r][0], yh0[0]);
+                            h1[r][j] = __hmul2(w[r][1], yh0[1]);
+                        } else {
+                            h0[r][j] = __hfma2(w[r][0], yh0[0], h0[r][j]);
+                            h1[r][j] = __hfma2(w[r][1], yh0[1], h1[r][j]);
+                        }
+                        h0[r][j] = __hfma2(w[r][2], yh0[2], h0[r][j]);
+                        h1[r][j] = __hfma2(w[r][3], yh0[3], h1[r][j]);
+                        h0[r][j] = __hfma2(w[r][4], yh1[0], h0[r][j]);
+                        h1[r][j] = __hfma2(w[r][5], yh1[1], h1[r][j]);
+                        h0[r][j] = __hfma2(w[r][6], yh1[2], h0[r][j]);
+                        h1[r][j] = __hfma2(w[r][7], yh1[3], h1[r][j]);
+                    } else {
+                        if (sh == 0) h0[r][j] = __hmul2(w[r][0], yh0[0]);
+                        else         h0[r][j] = __hfma2(w[r][0], yh0[0], h0[r][j]);
+                        h0[r][j] = __hfma2(w[r][1], yh0[1], h0[r][j]);
+                        h0[r][j] = __hfma2(w[r][2], yh0[2], h0[r][j]);
+                        h0[r][j] = __hfma2(w[r][3], yh0[3], h0[r][j]);
+                        h0[r][j] = __hfma2(w[r][4], yh1[0], h0[r][j]);
+                        h0[r][j] = __hfma2(w[r][5], yh1[1], h0[r][j]);
+                        h0[r][j] = __hfma2(w[r][6], yh1[2], h0[r][j]);
+                        h0[r][j] = __hfma2(w[r][7], yh1[3], h0[r][j]);
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int r = 0; r < R_ROWS; ++r) {
+#pragma unroll
+            for (int j = 0; j < BN; ++j) {
+                half2 s = h0[r][j];
+                if constexpr (DUAL_ACC) s = __hadd2(s, h1[r][j]);
+                const float2 f2 = __half22float2(s);
+                f_acc[r][j] += f2.x + f2.y;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R_ROWS; ++r) {
+        const int row = row0 + r;
+        if (row >= M) continue;
+#pragma unroll
+        for (int j = 0; j < BN; ++j) {
+            if (j >= N) continue;
+            float v = f_acc[r][j];
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            if (lane_k == 0) D[int64_t(j) * ldc + row] = v;
+        }
+    }
+}
+
+template <typename WLoader>
+inline cudaError_t gemv_shfl(
+        typename WLoader::Params wp,
+        const half * Y, float * D,
+        int M, int N, int K,
+        int ldy, int ldc,
+        cudaStream_t stream = 0) {
+    if (N == 1) {
+        gemv_shfl_kernel<WLoader, 1, 2, 2><<<(M + 15) / 16, 64, 0, stream>>>(wp, Y, D, M, N, K, ldy, ldc);
+    } else if (N == 2) {
+        gemv_shfl_kernel<WLoader, 2, 2, 2><<<(M + 15) / 16, 64, 0, stream>>>(wp, Y, D, M, N, K, ldy, ldc);
+    } else if (N <= 4) {
+        gemv_shfl_kernel<WLoader, 4, 2, 2><<<(M + 15) / 16, 64, 0, stream>>>(wp, Y, D, M, N, K, ldy, ldc);
+    } else {
+        gemv_shfl_kernel<WLoader, 8, 1, 2><<<(M + 7) / 8, 64, 0, stream>>>(wp, Y, D, M, N, K, ldy, ldc);
+    }
+    return cudaGetLastError();
+}
 
 // Generic Reg-Y GEMM kernel: D[N, M] = W[M, K] * Y[N, K]^T (Y row-major half, D col-major float ldc >= M).
 // Supported tile configs (all load exactly 16 weights/thread/K-tile via WLoader):
@@ -417,6 +596,12 @@ inline cudaError_t gemm(
         }
         return cudaGetLastError();
     };
+
+    if constexpr (detail::has_unpack_h2<WLoader>::value) {
+        if (N >= 1 && N <= 8 && (K & 255) == 0 && (ldy & 7) == 0) {
+            return gemv_shfl<WLoader>(wp, Y, D, M, N, K, ldy, ldc, stream);
+        }
+    }
 
     if (N <= 16) {
         return dispatch(std::integral_constant<int, 32>{}, std::integral_constant<int, 16>{},

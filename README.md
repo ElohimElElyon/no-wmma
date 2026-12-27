@@ -30,15 +30,19 @@ reg_y::flush_f32<4>(h_acc, f_acc, col_scales);
 | `reg_y::mma_k_tile<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(...)` | Core `2*TM2 x TN` warp-shuffle Reg-Y `HFMA2` tile loop over staged `sW` (`LDS.128`/`LDS.64`) |
 | `reg_y::flush_f32<TN, TM2>(h_acc, f_acc, scales)` | Periodic FP16x2 -> FP32 accumulation flush with per-column scale |
 | `reg_y::flush_f32_unscaled<TN, TM2>(h_acc, f_acc)` | Periodic FP16x2 -> FP32 accumulation flush (unit scale) |
-| `reg_y::gemm<WLoader>(...)` | Generic Reg-Y GEMM with custom 16-elem/thread `WLoader` + auto tile routing (`32x16` 1-warp / `64x32` / `64x64`) + Stream-K |
-| `reg_y::gemm_f16(...)` | Ready-to-run `F16 -> F32` GEMM (`32x16` 0-barrier / `64x32` / `64x64`, Stream-K / 2D) |
+| `reg_y::gemv_shfl<WLoader>(...)` | 1D `SHFL_X` GEMV for `N=1..8` (0 SMEM, 0 barriers, `545 GB/s` at `N=1`, `2.1–3.5 TF` at `N=4..8`) |
+| `reg_y::gemm<WLoader>(...)` | Generic Reg-Y GEMM with custom `WLoader` + auto routing (`1D SHFL_X` / `32x16` / `64x32` / `64x64`) + Stream-K |
+| `reg_y::gemm_f16(...)` | Ready-to-run `F16 -> F32` GEMM/GEMV (`N=1..8` 1D `SHFL_X` + `32x16` / `64x32` / `64x64`) |
 
 ## Benchmarks (Tesla P100-PCIE-16GB, `sm_60`, 56 SMs)
 
-Compiled with `nvcc -O3 -arch=sm_60 -std=c++17 -Iinclude bench/bench_reg_y.cu -o bench_reg_y` (**`STACK: 0`**, **`LOCAL: 0`** across all 6 kernels; `2.5 / 4.6 / 9.2 KB` SMEM):
+Compiled with `nvcc -O3 -arch=sm_60 -std=c++17 -Iinclude bench/bench_reg_y.cu -o bench_reg_y` (**`STACK: 0`**, **`LOCAL: 0`** across all 10 kernels; `0 / 2.5 / 4.6 / 9.2 KB` SMEM):
 
 | Shape (`M x N x K`) | Tile | Time | Throughput | NMSE vs FP64 |
 | :--- | :--- | ---: | ---: | ---: |
+| `4096 x 1 x 4096` | `1D SHFL_X` (0 SMEM, 0 bar) | 61.7 us | **0.54 TF (545 GB/s)** | `2.37e-7` |
+| `4096 x 4 x 4096` | `1D SHFL_X` (0 SMEM, 0 bar) | 63.7 us | **2.11 TF (529 GB/s)** | `4.16e-7` |
+| `4096 x 8 x 4096` | `1D SHFL_X` (0 SMEM, 0 bar) | 119.0 us | **2.26 TF** | `4.56e-7` |
 | `4096 x 16 x 4096` | `32x16` (1-warp, 0 bar) | 139.6 us | **3.85 TFLOP/s** | `6.33e-6` |
 | `4096 x 32 x 4096` | `64x32` (2-warp) | 166.0 us | **6.47 TFLOP/s** | `6.02e-6` |
 | `4096 x 64 x 4096` | `64x64` (4-warp) | 201.4 us | **10.66 TFLOP/s** | `5.27e-6` |
