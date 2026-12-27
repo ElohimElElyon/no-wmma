@@ -31,10 +31,10 @@ reg_y::flush_f32<4>(h_acc, f_acc, col_scales);
 | `reg_y::flush_f32<TN, TM2>(h_acc, f_acc, scales)` | Periodic FP16x2 -> FP32 accumulation flush with per-column scale |
 | `reg_y::flush_f32_unscaled<TN, TM2>(h_acc, f_acc)` | Periodic FP16x2 -> FP32 accumulation flush (unit scale) |
 | `reg_y::gemv_shfl<WLoader>(...)` | 1D `SHFL_X` GEMV for `N=1..8` (`K_LANES=16`, 0 SMEM, 0 bar, **`575 GB/s`** `N=1`, **`4.18 TF`** `N=8`) |
-| `reg_y::gemm<WLoader>(...)` | Generic Reg-Y GEMM with custom `WLoader` + auto routing (`1D SHFL_X` / `32x16x32` / `64x32x32` / `64x64x32`) |
-| `reg_y::gemm_f16_to_f16(...)` | `F16 -> F16` GEMM using native `RED.E.ADD.F16x2` (`+11–50%` faster on Stream-K) |
+| `reg_y::gemm<WLoader>(...)` | Generic Reg-Y GEMM with custom `WLoader` + auto routing (`1D SHFL_X` / `32x16x32` / `64x32x32` / `64x64x32` / `64x128x32`) |
+| `reg_y::gemm_f16_to_f16(...)` | `F16 -> F16` GEMM using native `RED.E.ADD.F16x2` (`0` spills, up to **`14.69 TF`** on `4096³`) |
 | `reg_y::gemm_grouped<WLoader>(...)` | Persistent Grouped-MoE GEMM (`64x32x32`, 1 launch for `E` uneven experts, 0 `atomicAdd` on `D`) |
-| `reg_y::gemm_f16(...)` | Ready-to-run `F16 -> F32` GEMM/GEMV (`N=1..8` 1D `SHFL_X` + `32x16x32` / `64x32x32` / `64x64x32`) |
+| `reg_y::gemm_f16(...)` | Ready-to-run `F16 -> F32` GEMM/GEMV (`N=1..8` 1D `SHFL_X`, `N<=16` `32x16`, `N<=32` `64x32`, `N<=96` `64x64`, `N>96` `64x128x32`) |
 
 ### Optional Quantized Loaders (`include/reg_y_loaders.cuh`)
 
@@ -61,7 +61,9 @@ Compiled with `nvcc -O3 -arch=sm_60 -std=c++17 -Iinclude bench/bench_reg_y.cu -o
 | `4096 x 128 x 4096` | `64x64x32` (4-warp) | 348.1 us | **12.34 TFLOP/s** | `5.52e-6` |
 | `6656 x 64 x 6656` | `64x64x32` (4-warp) | 464.5 us | **12.21 TFLOP/s** | `5.56e-6` |
 | `9984 x 128 x 6656` | `64x64x32` (4-warp) | 1337.8 us | **12.72 TFLOP/s** | `6.04e-6` |
-| `4096 x 512 x 4096` | `64x64x32` (4-warp) | 1273.7 us | **13.49 TFLOP/s** | `5.51e-6` |
+| `4096 x 512 x 4096` | `64x128x32` (4-warp `8x8` split-Y) | 1249.0 us | **13.75 TF** (`14.19 TF` f16) | `5.63e-6` |
+| `12800 x 1024 x 5120` | `64x128x32` (4-warp `8x8` split-Y) | 9408.5 us | **14.28 TF** (`14.58 TF` f16) | `5.50e-6` |
+| `4096 x 4096 x 4096` | `64x128x32` (4-warp `8x8` split-Y) | 9642.4 us | **14.35 TF** (`14.69 TF` f16) | `5.55e-6` |
 
 ## License
 

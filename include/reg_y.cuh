@@ -441,7 +441,7 @@ static __global__ void gemm_kernel(
     constexpr int W_SLOTS    = ((BM * BK) / THR) / 16; // 1 (16 W/thr) or 2 (32 W/thr for 32x16x32)
 
     static_assert(W_SLOTS == 1 || W_SLOTS == 2, "W_SLOTS must be 1 or 2");
-    static_assert(K_PER_LANE == 4 || K_PER_LANE == 8, "K_PER_LANE must be 4 or 8");
+    static_assert(K_PER_LANE == 4 || K_PER_LANE == 8 || K_PER_LANE == 16, "K_PER_LANE must be 4, 8, or 16");
     static_assert(K_FLUSH >= BK && (K_FLUSH % BK) == 0, "K_FLUSH must be a multiple of BK");
 
     __shared__ alignas(16) half sW[2][BK][SW_STRIDE];
@@ -521,9 +521,10 @@ static __global__ void gemm_kernel(
                 f_acc[i][j] = 0.0f;
 
         uint32_t y_reg[K_PER_LANE];
-        using YVec = typename std::conditional<K_PER_LANE == 8, uint4, uint2>::type;
+        constexpr bool SPLIT_Y = (K_PER_LANE == 16);
+        using YVec = typename std::conditional<K_PER_LANE >= 8, uint4, uint2>::type;
         YVec yr0_pf, yr1_pf;
-        if constexpr (K_PER_LANE == 8) {
+        if constexpr (K_PER_LANE >= 8) {
             yr0_pf = make_uint4(0u, 0u, 0u, 0u);
             yr1_pf = make_uint4(0u, 0u, 0u, 0u);
         } else {
@@ -540,12 +541,27 @@ static __global__ void gemm_kernel(
             for (int s = 0; s < W_SLOTS; ++s) wloader[s].template store<SW_STRIDE>(sW_wr_base + off + s * 16 * SW_STRIDE);
         };
         auto pf_y_adv = [&]() {
-            if (y0_ok) { yr0_pf = __ldg(reinterpret_cast<const YVec *>(Yp0)); Yp0 += BK; }
-            if (y1_ok) { yr1_pf = __ldg(reinterpret_cast<const YVec *>(Yp1)); Yp1 += BK; }
+            if constexpr (!SPLIT_Y) {
+                if (y0_ok) { yr0_pf = __ldg(reinterpret_cast<const YVec *>(Yp0)); Yp0 += BK; }
+                if (y1_ok) { yr1_pf = __ldg(reinterpret_cast<const YVec *>(Yp1)); Yp1 += BK; }
+            }
         };
         auto commit_y = [&]() {
-            if constexpr (K_PER_LANE == 8) pack_pair_k8(yr0_pf, yr1_pf, y_reg);
-            else                           pack_pair_k4(yr0_pf, yr1_pf, y_reg);
+            if constexpr (SPLIT_Y) {
+                // Stream 1 uint4 pair at a time -> saves 8 live regs, keeping 64x128x32 at 0 spills (3 CTAs/SM).
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const uint4 a = y0_ok ? __ldg(reinterpret_cast<const uint4 *>(Yp0) + c) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 b = y1_ok ? __ldg(reinterpret_cast<const uint4 *>(Yp1) + c) : make_uint4(0u, 0u, 0u, 0u);
+                    pack_pair_k8(a, b, y_reg + c * 8);
+                }
+                if (y0_ok) Yp0 += BK;
+                if (y1_ok) Yp1 += BK;
+            } else if constexpr (K_PER_LANE == 8) {
+                pack_pair_k8(yr0_pf, yr1_pf, y_reg);
+            } else {
+                pack_pair_k4(yr0_pf, yr1_pf, y_reg);
+            }
         };
 
         load_w();
@@ -572,22 +588,44 @@ static __global__ void gemm_kernel(
         mma_k_tile_ptr<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(sW_rd_base + st_off, ln, y_reg, h_acc);
         flush_f32_unscaled<TN, TM2>(h_acc, f_acc);
 
+        if constexpr (std::is_same<OutT, half>::value) {
+            if (is_full) {
 #pragma unroll
-        for (int j = 0; j < TN; ++j) {
-            const int col = blk_n + tn_base + j;
-            if (col < N) {
-                if constexpr (std::is_same<OutT, half>::value) {
+                for (int j = 0; j < TN; ++j) {
+                    const int col = blk_n + tn_base + j;
+                    if (col < N) {
 #pragma unroll
-                    for (int i = 0; i < TM2; ++i) {
-                        const int row = blk_m + tm_base + i * 2;
-                        if (row + 1 < M) {
-                            const half2 h2 = __floats2half2_rn(f_acc[i * 2 + 0][j], f_acc[i * 2 + 1][j]);
-                            half2 * dst = reinterpret_cast<half2 *>(D + int64_t(col) * ldc + row);
-                            if (is_full) *dst = h2;
-                            else         red_global_add_f16x2(dst, h2);
+                        for (int i = 0; i < TM2; ++i) {
+                            const int row = blk_m + tm_base + i * 2;
+                            if (row + 1 < M) {
+                                *reinterpret_cast<half2 *>(D + int64_t(col) * ldc + row) =
+                                    __floats2half2_rn(f_acc[i * 2 + 0][j], f_acc[i * 2 + 1][j]);
+                            }
                         }
                     }
-                } else {
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    const int col = blk_n + tn_base + j;
+                    if (col < N) {
+#pragma unroll
+                        for (int i = 0; i < TM2; ++i) {
+                            const int row = blk_m + tm_base + i * 2;
+                            if (row + 1 < M) {
+                                red_global_add_f16x2(
+                                    reinterpret_cast<half2 *>(D + int64_t(col) * ldc + row),
+                                    __floats2half2_rn(f_acc[i * 2 + 0][j], f_acc[i * 2 + 1][j]));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                const int col = blk_n + tn_base + j;
+                if (col < N) {
 #pragma unroll
                     for (int i = 0; i < TM; ++i) {
                         const int row = blk_m + tm_base + i;
@@ -610,7 +648,8 @@ static __global__ void gemm_kernel(
 //   N=1..8   : 1D SHFL_X (K_LANES=16, 0 SMEM, 0 BAR)
 //   N=9..16  : 32x16x32  (1-warp, 0 BAR)
 //   N=17..32 : 64x32x32  (4-warp)
-//   N>32     : 64x64x32  (4-warp)
+//   N=33..96 : 64x64x32  (4-warp, 8x4/thr, 4 CTAs/SM)
+//   N>96     : 64x128x32 (4-warp, 8x8/thr, 3 CTAs/SM, split-Y, 14.6+ TF)
 // Supports OutT = float (RED.F32) or OutT = half (native RED.F16x2, +11-50% on Stream-K; requires even ldc).
 template <typename WLoader, int K_FLUSH = 256, typename OutT = float>
 inline cudaError_t gemm(
@@ -626,19 +665,20 @@ inline cudaError_t gemm(
         }
     }
 
-    auto dispatch = [&](auto bm_tag, auto bn_tag, auto bk_tag, auto thr_tag, auto mc_tag) -> cudaError_t {
-        constexpr int BM  = decltype(bm_tag)::value;
-        constexpr int BN  = decltype(bn_tag)::value;
-        constexpr int BK  = decltype(bk_tag)::value;
-        constexpr int THR = decltype(thr_tag)::value;
-        constexpr int MC  = decltype(mc_tag)::value;
-        const int tiles_m = (M + BM - 1) / BM;
-        const int tiles_n = (N + BN - 1) / BN;
-        const int total_tiles = tiles_m * tiles_n;
-        const int n_ctas = num_sms * MC;
-        const int rem = total_tiles % n_ctas;
-        const int waves = (total_tiles + n_ctas - 1) / n_ctas;
-        const bool use_sk = (K >= K_FLUSH) && (total_tiles < n_ctas || (rem != 0 && total_tiles * 100 < waves * n_ctas * 92));
+    auto dispatch = [&](auto bm_tag, auto bn_tag, auto bk_tag, auto thr_tag, auto mc_tag, auto force_sk_tag) -> cudaError_t {
+        constexpr int BM       = decltype(bm_tag)::value;
+        constexpr int BN       = decltype(bn_tag)::value;
+        constexpr int BK       = decltype(bk_tag)::value;
+        constexpr int THR      = decltype(thr_tag)::value;
+        constexpr int MC       = decltype(mc_tag)::value;
+        constexpr bool F_SK    = decltype(force_sk_tag)::value;
+        const int tiles_m      = (M + BM - 1) / BM;
+        const int tiles_n      = (N + BN - 1) / BN;
+        const int total_tiles  = tiles_m * tiles_n;
+        const int n_ctas       = num_sms * MC;
+        const int rem          = total_tiles % n_ctas;
+        const int waves        = (total_tiles + n_ctas - 1) / n_ctas;
+        const bool use_sk      = (K >= K_FLUSH) && (F_SK || total_tiles < n_ctas || (rem != 0 && total_tiles * 100 < waves * n_ctas * 92));
         if (use_sk) {
             cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(OutT), stream);
             if (err != cudaSuccess) return err;
@@ -655,15 +695,22 @@ inline cudaError_t gemm(
     if (N <= 16) {
         return dispatch(std::integral_constant<int, 32>{}, std::integral_constant<int, 16>{},
                         std::integral_constant<int, 32>{}, std::integral_constant<int, 32>{},
-                        std::integral_constant<int, 12>{});
+                        std::integral_constant<int, 12>{}, std::false_type{});
     } else if (N <= 32) {
         return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 32>{},
                         std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
-                        std::integral_constant<int, 4>{});
+                        std::integral_constant<int, 4>{}, std::false_type{});
     } else {
+        if constexpr (std::is_same<WLoader, Fp16WLoader>::value) {
+            if (N > 96) {
+                return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 128>{},
+                                std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
+                                std::integral_constant<int, 3>{}, std::true_type{});
+            }
+        }
         return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{},
                         std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
-                        std::integral_constant<int, 4>{});
+                        std::integral_constant<int, 4>{}, std::false_type{});
     }
 }
 
