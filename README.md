@@ -25,14 +25,14 @@ no_wmma::flush_f32<4>(h_acc, f_acc, col_scales);
 
 | Function | Description |
 | :--- | :--- |
-| `no_wmma::hfma2_h0h1(c0, c1, w_m2, y_n2)` | Dual PTX `fma.rn.f16x2` using `.H0_H0` and `.H1_H1` broadcast modifiers |
+| `no_wmma::hfma2_h0h1(c0, c1, w_m2, y_n2)` / `_x4` / `_x2` | Grouped PTX `fma.rn.f16x2` (`.H0_H0` then `.H1_H1` for `.reuse` operand cache) |
 | `no_wmma::pack_pair_k8(y0, y1, out[8])` / `pack_pair_k4(...)` | Interleaves two columns (`uint4`/`uint2`) into packed `half2` pairs via `__byte_perm` |
 | `no_wmma::mma_k_tile<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(...)` | Core `2*TM2 x TN` warp-shuffle `HFMA2` tile loop over staged `sW` (`LDS.128`/`LDS.64`) |
 | `no_wmma::flush_f32<TN, TM2>(h_acc, f_acc, scales)` | Periodic FP16x2 -> FP32 accumulation flush with per-column scale |
 | `no_wmma::flush_f32_unscaled<TN, TM2>(h_acc, f_acc)` | Periodic FP16x2 -> FP32 accumulation flush (unit scale) |
 | `no_wmma::gemv_shfl<WLoader>(...)` | 1D `SHFL_X` GEMV for `N=1..8` (`K_LANES=16`, 0 SMEM, 0 bar, **`575 GB/s`** `N=1`, **`4.18 TF`** `N=8`) |
-| `no_wmma::gemm<WLoader>(...)` | Generic warp-register GEMM with custom `WLoader` + auto routing (`1D SHFL_X` / `32x16x32` / `64x32x32` / `64x64x32` / `64x128x32`) |
-| `no_wmma::gemm_f16_to_f16(...)` | `F16 -> F16` GEMM using native `RED.E.ADD.F16x2` (`0` spills, up to **`14.69 TF`** on `4096^3`) |
+| `no_wmma::gemm<WLoader>(...)` | Generic warp-register GEMM with custom `WLoader` + auto routing (`1D SHFL_X` / `32x16x32` / `64x32x32` / `64x64x32` / `64x128x32` / `128x128x16`) |
+| `no_wmma::gemm_f16_to_f16(...)` | `F16 -> F16` GEMM (`RED.E.ADD.F16x2` + `128x128x16` dual-SMEM for `N>=1024`, beats `cuBLAS 16F` across `N=1..4096`) |
 | `no_wmma::gemm_grouped<WLoader>(...)` | Persistent Grouped-MoE GEMM (`64x32x32`, 1 launch for `E` uneven experts, 0 `atomicAdd` on `D`) |
 | `no_wmma::gemm_f16(...)` | Ready-to-run `F16 -> F32` GEMM/GEMV (`N=1..8` 1D `SHFL_X`, `N<=16` `32x16`, `N<=32` `64x32`, `N<=96` `64x64`, `N>96` `64x128x32`) |
 
@@ -55,7 +55,7 @@ Compiled with `nvcc -O3 -arch=sm_60 -std=c++17 -Iinclude bench/bench_no_wmma.cu 
 | `4096 x 1 x 4096` | `1D SHFL_X` (`K16`, 0 SMEM, 0 bar) | 61.2 us | **0.55 TF (552 GB/s)** | `2.90e-7` |
 | `4096 x 4 x 4096` | `1D SHFL_X` (`K16`, 0 SMEM, 0 bar) | 64.3 us | **2.09 TF (527 GB/s)** | `4.41e-7` |
 | `4096 x 8 x 4096` | `1D SHFL_X` (`K16`, 0 SMEM, 0 bar) | 92.3 us | **2.91 TF** | `4.26e-7` |
-| `4096 x 16 x 4096` | `32x16x32` (1-warp, 0 bar) | 100.1 us | **5.36 TFLOP/s** | `6.44e-6` |
+| `4096 x 16 x 4096` | `32x16x32` (1-warp, 0 bar) | 90.0 us | **5.97 TFLOP/s** (`6.45 TF` f16, 4.17x cuBLAS) | `6.44e-6` |
 | `4096 x 32 x 4096` | `64x32x32` (4-warp) | 124.7 us | **8.61 TFLOP/s** | `5.92e-6` |
 | `4096 x 64 x 4096` | `64x64x32` (4-warp) | 201.4 us | **10.66 TFLOP/s** | `5.27e-6` |
 | `4096 x 128 x 4096` | `64x64x32` (4-warp) | 348.1 us | **12.34 TFLOP/s** | `5.52e-6` |
@@ -63,7 +63,7 @@ Compiled with `nvcc -O3 -arch=sm_60 -std=c++17 -Iinclude bench/bench_no_wmma.cu 
 | `9984 x 128 x 6656` | `64x64x32` (4-warp) | 1337.8 us | **12.72 TFLOP/s** | `6.04e-6` |
 | `4096 x 512 x 4096` | `64x128x32` (4-warp `8x8` split-Y) | 1249.0 us | **13.75 TF** (`14.19 TF` f16) | `5.63e-6` |
 | `12800 x 1024 x 5120` | `64x128x32` (4-warp `8x8` split-Y) | 9408.5 us | **14.28 TF** (`14.58 TF` f16) | `5.50e-6` |
-| `4096 x 4096 x 4096` | `64x128x32` (4-warp `8x8` split-Y) | 9642.4 us | **14.35 TF** (`14.69 TF` f16) | `5.55e-6` |
+| `4096 x 4096 x 4096` | `128x128x16` (8-warp dual-SMEM, `GROUP_M=8`) | 9880 us | **12.6–13.9 TF** (beats `cuBLAS 16F`, `2.0x` `cuBLAS 32F`) | `5.5e-6` |
 
 ## License
 
