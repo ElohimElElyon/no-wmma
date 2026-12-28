@@ -1,54 +1,54 @@
-# reg-y
+# no-wmma
 
-Single-header CUDA **Reg-Y** `HFMA2` tile micro-kernel for GP100 (`sm_60`) and other SIMT FP16x2 GPUs without Tensor Cores.
+Single-header CUDA **software warp-register GEMM (WMMA alternative)** for GP100 (`sm_60`) and other SIMT FP16x2 GPUs without Tensor Cores.
 
-Instead of staging both `W` and `Y` in shared memory, `reg-y` keeps `Y` entirely in registers across warp lanes and broadcasts pairs via `__shfl_sync` + PTX `fma.rn.f16x2` (`.H0_H0` / `.H1_H1` modifiers), while streaming only `W` through a conflict-free double-buffered SMEM tile (`sW[2][BK][BM + 8]`). Periodic FP16 -> FP32 flushes prevent long-K accumulation drift.
+Instead of staging both `W` and `Y` in shared memory, `no-wmma` keeps `Y` entirely in registers across warp lanes (register-resident `Y` / Reg-Y) and broadcasts pairs via `__shfl_sync` + PTX `fma.rn.f16x2` (`.H0_H0` / `.H1_H1` modifiers), while streaming only `W` through a conflict-free double-buffered SMEM tile (`sW[2][BK][BM + 8]`). Periodic FP16 -> FP32 flushes prevent long-K accumulation drift.
 
 ## Usage
 
 ```cuda
-#include "reg_y.cuh"
+#include "no_wmma.cuh"
 
 // 1. Standalone FP16 -> FP32 GEMM: D[N, M] = W[M, K] * Y[N, K]^T
-reg_y::gemm_f16(dW, dY, dD, M, N, K, /*ldw=*/K, /*ldy=*/K, /*ldc=*/M, /*num_sms=*/56, stream);
+no_wmma::gemm_f16(dW, dY, dD, M, N, K, /*ldw=*/K, /*ldy=*/K, /*ldc=*/M, /*num_sms=*/56, stream);
 
-// 2. Custom quantized GEMM (plug in a 16-elem/thread WLoader, e.g. no-fp4 / no-fp8 / no-bf16 / no-int):
-reg_y::gemm<MyWLoader>(w_params, dY, dD, M, N, K, ldy, ldc, /*num_sms=*/56, stream);
+// 2. Custom quantized GEMM (plug in a 16-elem/thread WLoader, e.g. no-fp4 / no-fp8 / no-bf16 / no-intq):
+no_wmma::gemm<MyWLoader>(w_params, dY, dD, M, N, K, ldy, ldc, /*num_sms=*/56, stream);
 
 // 3. Or call the low-level tile primitives directly:
-reg_y::pack_pair_k8(yr0, yr1, y_reg);
-reg_y::mma_k_tile<32, 4, 8, 8, 72>(sW[st], tm_base, ln, y_reg, h_acc);
-reg_y::flush_f32<4>(h_acc, f_acc, col_scales);
+no_wmma::pack_pair_k8(yr0, yr1, y_reg);
+no_wmma::mma_k_tile<32, 4, 8, 8, 72>(sW[st], tm_base, ln, y_reg, h_acc);
+no_wmma::flush_f32<4>(h_acc, f_acc, col_scales);
 ```
 
-## API (`include/reg_y.cuh`)
+## API (`include/no_wmma.cuh`)
 
 | Function | Description |
 | :--- | :--- |
-| `reg_y::hfma2_h0h1(c0, c1, w_m2, y_n2)` | Dual PTX `fma.rn.f16x2` using `.H0_H0` and `.H1_H1` broadcast modifiers |
-| `reg_y::pack_pair_k8(y0, y1, out[8])` / `pack_pair_k4(...)` | Interleaves two columns (`uint4`/`uint2`) into packed `half2` pairs via `__byte_perm` |
-| `reg_y::mma_k_tile<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(...)` | Core `2*TM2 x TN` warp-shuffle Reg-Y `HFMA2` tile loop over staged `sW` (`LDS.128`/`LDS.64`) |
-| `reg_y::flush_f32<TN, TM2>(h_acc, f_acc, scales)` | Periodic FP16x2 -> FP32 accumulation flush with per-column scale |
-| `reg_y::flush_f32_unscaled<TN, TM2>(h_acc, f_acc)` | Periodic FP16x2 -> FP32 accumulation flush (unit scale) |
-| `reg_y::gemv_shfl<WLoader>(...)` | 1D `SHFL_X` GEMV for `N=1..8` (`K_LANES=16`, 0 SMEM, 0 bar, **`575 GB/s`** `N=1`, **`4.18 TF`** `N=8`) |
-| `reg_y::gemm<WLoader>(...)` | Generic Reg-Y GEMM with custom `WLoader` + auto routing (`1D SHFL_X` / `32x16x32` / `64x32x32` / `64x64x32` / `64x128x32`) |
-| `reg_y::gemm_f16_to_f16(...)` | `F16 -> F16` GEMM using native `RED.E.ADD.F16x2` (`0` spills, up to **`14.69 TF`** on `4096³`) |
-| `reg_y::gemm_grouped<WLoader>(...)` | Persistent Grouped-MoE GEMM (`64x32x32`, 1 launch for `E` uneven experts, 0 `atomicAdd` on `D`) |
-| `reg_y::gemm_f16(...)` | Ready-to-run `F16 -> F32` GEMM/GEMV (`N=1..8` 1D `SHFL_X`, `N<=16` `32x16`, `N<=32` `64x32`, `N<=96` `64x64`, `N>96` `64x128x32`) |
+| `no_wmma::hfma2_h0h1(c0, c1, w_m2, y_n2)` | Dual PTX `fma.rn.f16x2` using `.H0_H0` and `.H1_H1` broadcast modifiers |
+| `no_wmma::pack_pair_k8(y0, y1, out[8])` / `pack_pair_k4(...)` | Interleaves two columns (`uint4`/`uint2`) into packed `half2` pairs via `__byte_perm` |
+| `no_wmma::mma_k_tile<BK, TN, PAIRS, K_PER_LANE, SW_STRIDE, TM2>(...)` | Core `2*TM2 x TN` warp-shuffle `HFMA2` tile loop over staged `sW` (`LDS.128`/`LDS.64`) |
+| `no_wmma::flush_f32<TN, TM2>(h_acc, f_acc, scales)` | Periodic FP16x2 -> FP32 accumulation flush with per-column scale |
+| `no_wmma::flush_f32_unscaled<TN, TM2>(h_acc, f_acc)` | Periodic FP16x2 -> FP32 accumulation flush (unit scale) |
+| `no_wmma::gemv_shfl<WLoader>(...)` | 1D `SHFL_X` GEMV for `N=1..8` (`K_LANES=16`, 0 SMEM, 0 bar, **`575 GB/s`** `N=1`, **`4.18 TF`** `N=8`) |
+| `no_wmma::gemm<WLoader>(...)` | Generic warp-register GEMM with custom `WLoader` + auto routing (`1D SHFL_X` / `32x16x32` / `64x32x32` / `64x64x32` / `64x128x32`) |
+| `no_wmma::gemm_f16_to_f16(...)` | `F16 -> F16` GEMM using native `RED.E.ADD.F16x2` (`0` spills, up to **`14.69 TF`** on `4096^3`) |
+| `no_wmma::gemm_grouped<WLoader>(...)` | Persistent Grouped-MoE GEMM (`64x32x32`, 1 launch for `E` uneven experts, 0 `atomicAdd` on `D`) |
+| `no_wmma::gemm_f16(...)` | Ready-to-run `F16 -> F32` GEMM/GEMV (`N=1..8` 1D `SHFL_X`, `N<=16` `32x16`, `N<=32` `64x32`, `N<=96` `64x64`, `N>96` `64x128x32`) |
 
-### Optional Quantized Loaders (`include/reg_y_loaders.cuh`)
+### Optional Quantized Loaders (`include/no_wmma_loaders.cuh`)
 
 Auto-detects sibling `no-*` headers via `__has_include` (`0` spills across all 2D, 1D `SHFL_X`, and Grouped-MoE paths):
-- `reg_y::Bf16WLoader` (`no-bf16`)
-- `reg_y::Fp8RowWLoader` (`no-fp8`)
-- `reg_y::Nvfp4B16WLoader` (`no-fp4`)
-- `reg_y::Int8RowWLoader` (`no-int`, 3-ALU `PRMT` subnormal)
-- `reg_y::Q8_0WLoader` (`no-int`, ggml 34B `block_q8_0` via 3-ALU `PRMT` subnormal)
-- `reg_y::Q4_0WLoader` (`no-int`, ggml 18B `block_q4_0` via zero-`HSUB2` subnormal)
+- `no_wmma::Bf16WLoader` (`no-bf16`)
+- `no_wmma::Fp8RowWLoader` (`no-fp8`)
+- `no_wmma::Nvfp4B16WLoader` (`no-fp4`)
+- `no_wmma::Int8RowWLoader` (`no-intq`, 3-ALU `PRMT` subnormal)
+- `no_wmma::Q8_0WLoader` (`no-intq`, ggml 34B `block_q8_0` via 3-ALU `PRMT` subnormal)
+- `no_wmma::Q4_0WLoader` (`no-intq`, ggml 18B `block_q4_0` via zero-`HSUB2` subnormal)
 
 ## Benchmarks (Tesla P100-PCIE-16GB, `sm_60`, 56 SMs)
 
-Compiled with `nvcc -O3 -arch=sm_60 -std=c++17 -Iinclude bench/bench_reg_y.cu -o bench_reg_y` (**`STACK: 0`**, **`LOCAL: 0`** across all kernels):
+Compiled with `nvcc -O3 -arch=sm_60 -std=c++17 -Iinclude bench/bench_no_wmma.cu -o bench_no_wmma` (**`STACK: 0`**, **`LOCAL: 0`** across all kernels):
 
 | Shape (`M x N x K`) | Tile | Time | Throughput | NMSE vs FP64 |
 | :--- | :--- | ---: | ---: | ---: |

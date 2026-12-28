@@ -1,4 +1,4 @@
-#include "reg_y.cuh"
+#include "no_wmma.cuh"
 
 #include <cmath>
 #include <cstdio>
@@ -31,7 +31,7 @@ static void run_case(int M, int N, int K, int num_sms) {
     check_cuda(cudaMemcpy(dY, hY.data(), hY.size() * sizeof(half), cudaMemcpyHostToDevice), "H2D Y");
 
     // Warmup + correctness check on sampled entries
-    check_cuda(reg_y::gemm_f16(dW, dY, dD, M, N, K, K, K, M, num_sms), "gemm warmup");
+    check_cuda(no_wmma::gemm_f16(dW, dY, dD, M, N, K, K, K, M, num_sms), "gemm warmup");
     check_cuda(cudaDeviceSynchronize(), "sync");
     check_cuda(cudaMemcpy(hD.data(), dD, hD.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H D");
 
@@ -61,7 +61,7 @@ static void run_case(int M, int N, int K, int num_sms) {
     const int iters = 40;
     cudaEventRecord(ev0);
     for (int i = 0; i < iters; ++i) {
-        check_cuda(reg_y::gemm_f16(dW, dY, dD, M, N, K, K, K, M, num_sms), "gemm bench");
+        check_cuda(no_wmma::gemm_f16(dW, dY, dD, M, N, K, K, K, M, num_sms), "gemm bench");
     }
     cudaEventRecord(ev1);
     cudaEventSynchronize(ev1);

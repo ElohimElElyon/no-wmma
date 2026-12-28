@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <type_traits>
 
-// reg-y: Register-resident Y (Reg-Y) HFMA2 tile micro-kernel for GP100 (sm_60)
+// no-wmma: Software warp-register GEMM (WMMA alternative) using HFMA2 for GP100 (sm_60)
 // and other SIMT FP16x2 GPUs without Tensor Cores.
 //
 // Key idea:
@@ -18,9 +18,9 @@
 //       * N=17..32 : 64x32x32 (4-warp, 9.2 KB SMEM -> 8.61 TF)
 //       * N>32     : 64x64x32 (4-warp, 9.2 KB SMEM -> 13.5-14.4 TF; Stream-K / 2D)
 //   - Supports FP32 output (RED.E.ADD.F32) and native FP16x2 output (RED.E.ADD.F16x2, +11-50% on Stream-K).
-//   - Custom quantized formats (no-fp4, no-fp8, no-bf16, no-int) plug in via WLoader.
+//   - Custom quantized formats (no-fp4, no-fp8, no-bf16, no-intq) plug in via WLoader.
 
-namespace reg_y {
+namespace no_wmma {
 
 // Dual HFMA2 outer-product step:
 //   c0 += w_m2 * (y_n2.lo, y_n2.lo)   -> SASS HFMA2 ..., R_y.H0_H0
@@ -957,4 +957,4 @@ inline cudaError_t gemm_grouped(
     return cudaGetLastError();
 }
 
-} // namespace reg_y
+} // namespace no_wmma

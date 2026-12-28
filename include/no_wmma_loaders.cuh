@@ -1,7 +1,7 @@
 #pragma once
 
-// Optional WLoader adapters connecting no-bf16, no-fp8, no-fp4, and no-int directly
-// into reg_y::gemm<Loader>, reg_y::gemv_shfl<Loader>, and reg_y::gemm_grouped<Loader>.
+// Optional WLoader adapters connecting no-bf16, no-fp8, no-fp4, and no-intq directly
+// into no_wmma::gemm<Loader>, no_wmma::gemv_shfl<Loader>, and no_wmma::gemm_grouped<Loader>.
 //
 // Each loader stages 16 weights/thread into registers via LDG.128/64 and implements BOTH:
 //   - store<SW_STRIDE>(sW_wr_ptr)  : 2D GEMM & Grouped-MoE (32x16 / 64x32 / 64x64)
@@ -9,34 +9,34 @@
 //
 // Auto-detects available no-* headers via __has_include (pass -I<repo>/include).
 
-#include "reg_y.cuh"
+#include "no_wmma.cuh"
 
 #if __has_include("no_bf16.cuh")
 #include "no_bf16.cuh"
-#define REG_Y_HAS_NO_BF16 1
+#define NO_WMMA_HAS_NO_BF16 1
 #endif
 
 #if __has_include("no_fp8.cuh")
 #include "no_fp8.cuh"
-#define REG_Y_HAS_NO_FP8 1
+#define NO_WMMA_HAS_NO_FP8 1
 #endif
 
 #if __has_include("no_fp4.cuh")
 #include "no_fp4.cuh"
-#define REG_Y_HAS_NO_FP4 1
+#define NO_WMMA_HAS_NO_FP4 1
 #endif
 
-#if __has_include("no_int.cuh")
-#include "no_int.cuh"
-#define REG_Y_HAS_NO_INT 1
+#if __has_include("no_intq.cuh")
+#include "no_intq.cuh"
+#define NO_WMMA_HAS_NO_INTQ 1
 #endif
 
-namespace reg_y {
+namespace no_wmma {
 
 // ----------------------------------------------------------------------------
 // 1. BF16 (row-major uint16_t W[M, K], ldw multiple of 8) -> 10-ALU no_bf16
 // ----------------------------------------------------------------------------
-#if defined(REG_Y_HAS_NO_BF16)
+#if defined(NO_WMMA_HAS_NO_BF16)
 struct Bf16WLoader {
     struct Params {
         const uint16_t * W;
@@ -89,7 +89,7 @@ struct Bf16WLoader {
 // ----------------------------------------------------------------------------
 // 2. FP8 E4M3FN (row-major uint8_t W[M, K], optional per-row float scales[M])
 // ----------------------------------------------------------------------------
-#if defined(REG_Y_HAS_NO_FP8)
+#if defined(NO_WMMA_HAS_NO_FP8)
 struct Fp8RowWLoader {
     struct Params {
         const uint8_t * W;
@@ -155,7 +155,7 @@ struct Fp8RowWLoader {
 // 3. NVFP4 E2M1 block-16 (packed qs[M, K/2] + UE4M3 scales[M, K/16])
 //    Byte layout per 16-elem block: lo nibbles = elems 0..7, hi nibbles = elems 8..15.
 // ----------------------------------------------------------------------------
-#if defined(REG_Y_HAS_NO_FP4)
+#if defined(NO_WMMA_HAS_NO_FP4)
 struct Nvfp4B16WLoader {
     struct Params {
         const uint8_t * qs;     // [M, K/2] packed 2 nibbles/byte
@@ -238,7 +238,7 @@ struct Nvfp4B16WLoader {
 // 4. Signed INT8 (row-major int8_t W[M, K], optional per-row float scales[M])
 //    Uses 3-ALU PRMT subnormal unpack no_int8x4_to_half2x2_sub_p24_raw (* 2^-24).
 // ----------------------------------------------------------------------------
-#if defined(REG_Y_HAS_NO_INT)
+#if defined(NO_WMMA_HAS_NO_INTQ)
 struct Int8RowWLoader {
     struct Params {
         const int8_t * W;
@@ -482,4 +482,4 @@ struct Q4_0WLoader {
 };
 #endif
 
-} // namespace reg_y
+} // namespace no_wmma

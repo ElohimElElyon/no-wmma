@@ -2,4 +2,4 @@ build/
 *.o
 *.cubin
 *.ptx
-bench_reg_y
+bench_no_wmma
