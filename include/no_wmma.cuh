@@ -331,12 +331,8 @@ static __global__ void gemv_shfl_kernel(
         wl[r].init(wp, row0 + r, M, lane_k * 16);
     }
 
-    const half * Yp[BN];
-#pragma unroll
-    for (int j = 0; j < BN; ++j) {
-        const int col = (j < N) ? j : (N - 1);
-        Yp[j] = Y + int64_t(col) * ldy + lane * 8;
-    }
+    const half * Y_base = Y + lane * 8;
+    const int64_t ldy64 = (int64_t) ldy;
 
     float f_acc[R_ROWS][BN];
     half2 h0[R_ROWS][BN];
@@ -358,9 +354,10 @@ static __global__ void gemv_shfl_kernel(
         uint4 rf_y[BN];
 #pragma unroll
         for (int j = 0; j < BN; ++j) {
-            rf_y[j] = __ldg(reinterpret_cast<const uint4 *>(Yp[j]));
-            Yp[j] += BK_SUPER;
+            const int col = (j < N) ? j : (N - 1);
+            rf_y[j] = __ldg(reinterpret_cast<const uint4 *>(Y_base + col * ldy64));
         }
+        Y_base += BK_SUPER;
 
         half2 w[R_ROWS][8];
 #pragma unroll
@@ -437,22 +434,27 @@ static __global__ void gemv_shfl_kernel(
     }
 
 #pragma unroll
-    for (int r = 0; r < R_ROWS; ++r) {
-        const int row = row0 + r;
-        if (row >= M) continue;
+    for (int off = 8; off >= 1; off >>= 1) {
 #pragma unroll
-        for (int j = 0; j < BN; ++j) {
-            if (j >= N) continue;
-            float v = f_acc[r][j];
-            v += __shfl_xor_sync(0xffffffffu, v, 8);
-            v += __shfl_xor_sync(0xffffffffu, v, 4);
-            v += __shfl_xor_sync(0xffffffffu, v, 2);
-            v += __shfl_xor_sync(0xffffffffu, v, 1);
-            if (lane_k == 0) {
+        for (int r = 0; r < R_ROWS; ++r)
+#pragma unroll
+            for (int j = 0; j < BN; ++j) {
+                f_acc[r][j] += __shfl_xor_sync(0xffffffffu, f_acc[r][j], off);
+            }
+    }
+
+    if (lane_k == 0) {
+#pragma unroll
+        for (int r = 0; r < R_ROWS; ++r) {
+            const int row = row0 + r;
+            if (row >= M) continue;
+#pragma unroll
+            for (int j = 0; j < BN; ++j) {
+                if (j >= N) continue;
                 if constexpr (std::is_same<OutT, half>::value) {
-                    D[int64_t(j) * ldc + row] = __float2half_rn(v);
+                    D[int64_t(j) * ldc + row] = __float2half_rn(f_acc[r][j]);
                 } else {
-                    D[int64_t(j) * ldc + row] = v;
+                    D[int64_t(j) * ldc + row] = f_acc[r][j];
                 }
             }
         }
@@ -1037,6 +1039,153 @@ static __global__ void gemm_sk_128x128_f16_kernel(
     }
 }
 
+// Warp-Split Stream-K 128x128x16 Dual-SMEM HFMA2 GEMM for any 16-weight WLoader
+// (OutT=half, RED.F16x2, 2 CTAs/SM, 0 SHFL.IDX, 0 spills):
+//   - Warps 0..3 (tid 0..127)  : load & store 128 rows x 16 K of W via WLoader
+//   - Warps 4..7 (tid 128..255): load & store 128 cols x 16 K of Y (2x uint4)
+template <typename WLoader, int BK = 16, int MIN_CTAS = 2>
+__launch_bounds__(256, MIN_CTAS)
+static __global__ void gemm_sk_128x128_generic_kernel(
+        typename WLoader::Params wp,
+        const half * __restrict__ Y,
+        half       * __restrict__ D,
+        int M, int N, int K, int ldy, int ldc, int n_ctas) {
+    constexpr int STRIDE = 136;
+    __shared__ alignas(16) half     sW[2][BK][STRIDE];
+    __shared__ alignas(16) uint16_t sY[2][BK][STRIDE];
+
+    const int  tid  = threadIdx.x;
+    const int  wid  = tid >> 5;
+    const int  lane = tid & 31;
+    const bool is_w = (tid < 128);
+    const int  lidx = tid & 127;
+    const int  wm   = (wid & 3) * 32 + (lane & 3) * 8;
+    const int  wn   = (wid >> 2) * 64 + (lane >> 2) * 8;
+
+    const int tiles_m    = (M + 127) >> 7;
+    const int tiles_n    = (N + 127) >> 7;
+    const int n_kt       = K / BK;
+    const int total_work = tiles_m * tiles_n * n_kt;
+
+    const int w_start = (int) (((int64_t) total_work * blockIdx.x) / n_ctas);
+    const int w_end   = (int) (((int64_t) total_work * (blockIdx.x + 1)) / n_ctas);
+
+    int cur_w = w_start;
+    while (cur_w < w_end) {
+        const int  tile_id  = cur_w / n_kt;
+        const int  kt_start = cur_w - tile_id * n_kt;
+        const int  kt_end   = min(w_end, (tile_id + 1) * n_kt) - tile_id * n_kt;
+        const bool is_full  = (kt_start == 0 && kt_end == n_kt);
+        const int  blk_m    = (tile_id % tiles_m) << 7;
+        const int  blk_n    = (tile_id / tiles_m) << 7;
+
+        WLoader      wl;
+        const half * yp_cur = nullptr;
+        bool         y_ok   = false;
+        uint4        gy0    = make_uint4(0u, 0u, 0u, 0u);
+        uint4        gy1    = make_uint4(0u, 0u, 0u, 0u);
+
+        if (is_w) {
+            wl.init(wp, blk_m + lidx, M, kt_start * BK);
+        } else {
+            y_ok   = (blk_n + lidx < N);
+            yp_cur = y_ok ? (Y + int64_t(blk_n + lidx) * ldy + kt_start * BK) : nullptr;
+        }
+
+        auto pf_g = [&]() {
+            if (is_w) {
+                wl.load_and_advance(BK);
+            } else if (y_ok) {
+                gy0 = __ldg(reinterpret_cast<const uint4 *>(yp_cur + 0));
+                gy1 = __ldg(reinterpret_cast<const uint4 *>(yp_cur + 8));
+                yp_cur += BK;
+            }
+        };
+        auto store_s = [&](int st) {
+            if (is_w) {
+                wl.template store<STRIDE>(&sW[st][0][lidx]);
+            } else {
+                sY[st][ 0][lidx] = (uint16_t) (gy0.x); sY[st][ 1][lidx] = (uint16_t) (gy0.x >> 16);
+                sY[st][ 2][lidx] = (uint16_t) (gy0.y); sY[st][ 3][lidx] = (uint16_t) (gy0.y >> 16);
+                sY[st][ 4][lidx] = (uint16_t) (gy0.z); sY[st][ 5][lidx] = (uint16_t) (gy0.z >> 16);
+                sY[st][ 6][lidx] = (uint16_t) (gy0.w); sY[st][ 7][lidx] = (uint16_t) (gy0.w >> 16);
+                sY[st][ 8][lidx] = (uint16_t) (gy1.x); sY[st][ 9][lidx] = (uint16_t) (gy1.x >> 16);
+                sY[st][10][lidx] = (uint16_t) (gy1.y); sY[st][11][lidx] = (uint16_t) (gy1.y >> 16);
+                sY[st][12][lidx] = (uint16_t) (gy1.z); sY[st][13][lidx] = (uint16_t) (gy1.z >> 16);
+                sY[st][14][lidx] = (uint16_t) (gy1.w); sY[st][15][lidx] = (uint16_t) (gy1.w >> 16);
+            }
+        };
+
+        uint32_t acc[4][8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[i][j] = 0u;
+
+        pf_g();
+        store_s(0);
+        __syncthreads();
+
+        auto mma = [&](int st) {
+            uint4 wa[2], yb[2];
+            wa[0] = *reinterpret_cast<const uint4 *>(&sW[st][0][wm]);
+            yb[0] = *reinterpret_cast<const uint4 *>(&sY[st][0][wn]);
+#pragma unroll
+            for (int k = 0; k < BK; ++k) {
+                const int sc = k & 1, sn = sc ^ 1;
+                if (k + 1 < BK) {
+                    wa[sn] = *reinterpret_cast<const uint4 *>(&sW[st][k + 1][wm]);
+                    yb[sn] = *reinterpret_cast<const uint4 *>(&sY[st][k + 1][wn]);
+                }
+                const uint32_t yv[4] = { yb[sc].x, yb[sc].y, yb[sc].z, yb[sc].w };
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    hfma2_h0h1_x4(
+                        acc[0][p * 2 + 0], acc[1][p * 2 + 0], acc[2][p * 2 + 0], acc[3][p * 2 + 0],
+                        acc[0][p * 2 + 1], acc[1][p * 2 + 1], acc[2][p * 2 + 1], acc[3][p * 2 + 1],
+                        wa[sc].x, wa[sc].y, wa[sc].z, wa[sc].w, yv[p]);
+                }
+            }
+        };
+
+        int st = 0;
+        for (int kt = kt_start; kt + 1 < kt_end; ++kt) {
+            pf_g();
+            mma(st);
+            st ^= 1;
+            store_s(st);
+            __syncthreads();
+        }
+        mma(st);
+
+        const bool can_stg128 = is_full && ((ldc & 7) == 0) && (blk_m + wm + 7 < M);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = blk_n + wn + j;
+            if (col >= N) continue;
+            if (can_stg128) {
+                *reinterpret_cast<uint4 *>(D + int64_t(col) * ldc + blk_m + wm) =
+                    make_uint4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int row = blk_m + wm + i * 2;
+                    if (row + 1 < M) {
+                        if (is_full) {
+                            *reinterpret_cast<uint32_t *>(D + int64_t(col) * ldc + row) = acc[i][j];
+                        } else {
+                            red_global_add_f16x2(reinterpret_cast<half2 *>(D + int64_t(col) * ldc + row),
+                                                 *reinterpret_cast<const half2 *>(&acc[i][j]));
+                        }
+                    }
+                }
+            }
+        }
+        cur_w = (tile_id + 1) * n_kt;
+        if (cur_w < w_end) __syncthreads();
+    }
+}
+
 // Generic host launcher with combinatorial optimal routing:
 //   N=1..8   : 1D SHFL_X (K_LANES=16, 0 SMEM, 0 BAR)
 //   N=9..16  : 32x16x32  (1-warp, 0 BAR)
@@ -1130,6 +1279,17 @@ inline cudaError_t gemm(
                 return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 128>{},
                                 std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
                                 std::integral_constant<int, 3>{}, std::true_type{});
+            }
+        } else if constexpr (std::is_same<OutT, half>::value) {
+            const bool ok128 = ((M & 1) == 0 && (ldc & 1) == 0 && (K & 15) == 0 &&
+                                K >= 16 && (ldy & 7) == 0);
+            if (ok128 && N >= 128 && M >= 128) {
+                const int n_ctas = num_sms * 2;
+                cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(half), stream);
+                if (err != cudaSuccess) return err;
+                gemm_sk_128x128_generic_kernel<WLoader, 16, 2><<<n_ctas, 256, 0, stream>>>(
+                    wp, Y, D, M, N, K, ldy, ldc, n_ctas);
+                return cudaGetLastError();
             }
         }
         return dispatch(std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{},
