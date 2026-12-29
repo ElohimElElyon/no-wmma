@@ -149,6 +149,138 @@ struct Fp8RowWLoader {
         }
     }
 };
+
+// ----------------------------------------------------------------------------
+// 2b. OCP MXFP8 SoA (16B-aligned E4M3FN W[M, K] + E8M0 scales[M, K/32])
+//     16 consecutive K elements always lie inside one 32-elem block (1 LDG.128 + 1 LDG.U8).
+// ----------------------------------------------------------------------------
+struct Mxfp8SoaWLoader {
+    struct Params {
+        const uint8_t * W;      // [M, K] row-major E4M3FN (16B-aligned rows)
+        const uint8_t * scales; // [M, K/32] row-major E8M0 scales
+        int             ldw;    // K (multiple of 32)
+        int             lds;    // K / 32
+    };
+    const uint4   * cur_ptr;
+    const uint8_t * sc_row;
+    int             cur_k;
+    bool            valid;
+    uint8_t         e_sc;
+    uint4           q;
+
+    __device__ __forceinline__ void init(const Params & p, int row, int M, int k0) {
+        valid   = (row < M);
+        cur_ptr = valid ? reinterpret_cast<const uint4 *>(p.W + int64_t(row) * p.ldw + k0) : nullptr;
+        sc_row  = valid ? (p.scales + int64_t(row) * p.lds) : nullptr;
+        cur_k   = k0;
+        e_sc    = 0u;
+        q       = make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    __device__ __forceinline__ void load_and_advance(int bk) {
+        if (valid) {
+            q    = __ldg(cur_ptr);
+            e_sc = __ldg(sc_row + (cur_k >> 5));
+            cur_ptr += (bk >> 4);
+            cur_k   += bk;
+        }
+    }
+
+    __device__ __forceinline__ void unpack_h2(half2 out[8]) const {
+        const half2 sc256 = no_fp8_e8m0_to_half2_mul256(e_sc);
+        const uint32_t w[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            no_fp8_mxfp8x4_to_half2x2_finite(w[i], sc256, out[i * 2 + 0], out[i * 2 + 1]);
+        }
+    }
+
+    template <int SW_STRIDE>
+    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+        const half2 sc256 = no_fp8_e8m0_to_half2_mul256(e_sc);
+        uint16_t * dst = reinterpret_cast<uint16_t *>(sW_wr_ptr);
+        const uint32_t w[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            half2 ev, od;
+            no_fp8_mxfp8x4_to_half2x2_eo_finite(w[i], sc256, ev, od);
+            const uint32_t ue = *reinterpret_cast<const uint32_t *>(&ev);
+            const uint32_t uo = *reinterpret_cast<const uint32_t *>(&od);
+            dst[(i * 4 + 0) * SW_STRIDE] = (uint16_t) (ue);
+            dst[(i * 4 + 1) * SW_STRIDE] = (uint16_t) (uo);
+            dst[(i * 4 + 2) * SW_STRIDE] = (uint16_t) (ue >> 16);
+            dst[(i * 4 + 3) * SW_STRIDE] = (uint16_t) (uo >> 16);
+        }
+    }
+};
+
+// ----------------------------------------------------------------------------
+// 2c. OCP MXFP8 Zero-VRAM Super4 (super_mxfp8_x4: 132 B / 128 weights, 0% extra VRAM)
+//     Groups 4 consecutive 33B blocks into 4B-aligned [e[4] + qs[128]] -> 4x LDG.32, 0 SHF.R.
+// ----------------------------------------------------------------------------
+struct alignas(4) super_mxfp8_x4 {
+    uint8_t e[4];    // 4x E8M0 block scales (32 weights/block)
+    uint8_t qs[128]; // 4x 32 E4M3FN weights
+};
+static_assert(sizeof(super_mxfp8_x4) == 132, "super_mxfp8_x4 size mismatch");
+
+struct Mxfp8Super4WLoader {
+    static constexpr bool kPrefer256x128 = false;
+    struct Params {
+        const super_mxfp8_x4 * W;   // [M, K/128] row-major super_mxfp8_x4
+        int                    lds; // superblocks per row (K / 128)
+    };
+    const super_mxfp8_x4 * row_ptr;
+    int                    cur_k;
+    bool                   valid;
+    uint8_t                e_sc;
+    uint4                  q;
+
+    __device__ __forceinline__ void init(const Params & p, int row, int M, int k0) {
+        valid   = (row < M);
+        row_ptr = valid ? (p.W + int64_t(row) * p.lds) : nullptr;
+        cur_k   = k0;
+        e_sc    = 0u;
+        q       = make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    __device__ __forceinline__ void load_and_advance(int bk) {
+        if (valid) {
+            const super_mxfp8_x4 * sp = row_ptr + (cur_k >> 7);
+            e_sc = __ldg(&sp->e[(cur_k >> 5) & 3]);
+            const uint32_t * qp = reinterpret_cast<const uint32_t *>(sp->qs + (cur_k & 127));
+            q = make_uint4(__ldg(qp + 0), __ldg(qp + 1), __ldg(qp + 2), __ldg(qp + 3));
+            cur_k += bk;
+        }
+    }
+
+    __device__ __forceinline__ void unpack_h2(half2 out[8]) const {
+        const half2 sc256 = no_fp8_e8m0_to_half2_mul256(e_sc);
+        const uint32_t w[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            no_fp8_mxfp8x4_to_half2x2_finite(w[i], sc256, out[i * 2 + 0], out[i * 2 + 1]);
+        }
+    }
+
+    template <int SW_STRIDE>
+    __device__ __forceinline__ void store(half * __restrict__ sW_wr_ptr) const {
+        const half2 sc256 = no_fp8_e8m0_to_half2_mul256(e_sc);
+        uint16_t * dst = reinterpret_cast<uint16_t *>(sW_wr_ptr);
+        const uint32_t w[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            half2 ev, od;
+            no_fp8_mxfp8x4_to_half2x2_eo_finite(w[i], sc256, ev, od);
+            const uint32_t ue = *reinterpret_cast<const uint32_t *>(&ev);
+            const uint32_t uo = *reinterpret_cast<const uint32_t *>(&od);
+            dst[(i * 4 + 0) * SW_STRIDE] = (uint16_t) (ue);
+            dst[(i * 4 + 1) * SW_STRIDE] = (uint16_t) (uo);
+            dst[(i * 4 + 2) * SW_STRIDE] = (uint16_t) (ue >> 16);
+            dst[(i * 4 + 3) * SW_STRIDE] = (uint16_t) (uo >> 16);
+        }
+    }
+};
 #endif
 
 // ----------------------------------------------------------------------------

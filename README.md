@@ -80,7 +80,7 @@ no_wmma::gemm<no_wmma::Fp8RowWLoader, 256, half>({dW8, dSc, K}, dY, dD16, M, N, 
 | MoE | `gemm_grouped<WLoader>` | Persistent `64x32x32`, 1 launch for `E` uneven experts, 0 `atomicAdd` |
 
 **Optional quantized loaders** (`include/no_wmma_loaders.cuh`, auto-detected via `__has_include`):
-`Bf16WLoader` (`no-bf16`), `Fp8RowWLoader` (`no-fp8`), `Nvfp4B16WLoader` (`no-fp4`), `Int8RowWLoader` / `Q8_0WLoader` / `Q4_0WLoader` (`no-intq`).
+`Bf16WLoader` (`no-bf16`), `Fp8RowWLoader` / `Mxfp8SoaWLoader` / `Mxfp8Super4WLoader` (`super_mxfp8_x4`, 132 B, `no-fp8`), `Nvfp4B16WLoader` (`no-fp4`), `Int8RowWLoader` / `Q8_0WLoader` / `Q4_0WLoader` (`no-intq`).
 
 ```bash
 nvcc -O3 -DNDEBUG -std=c++17 -arch=sm_60 -use_fast_math -Iinclude bench/bench_no_wmma.cu -o bench_no_wmma
