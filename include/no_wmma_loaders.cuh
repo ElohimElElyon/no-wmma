@@ -328,6 +328,7 @@ __device__ __forceinline__ uint4 load_16b_align2(const uint8_t * qp) {
 //    Uses 4-5x LDG.32+SHF.R, pure half2 scale (0 F32/CVT), and in-order PRMT.
 // ----------------------------------------------------------------------------
 struct Q8_0WLoader {
+    static constexpr bool kPrefer256x128 = false;
     struct Params {
         const uint8_t * W;              // row-major array of 34-byte block_q8_0
         int             stride_w_bytes; // (K / 32) * 34
@@ -406,6 +407,7 @@ struct Q8_0WLoader {
 //    Uses 4-5x LDG.32+SHF.R, pure half2 scale (0 F32/CVT), and subnormal unpack.
 // ----------------------------------------------------------------------------
 struct Q4_0WLoader {
+    static constexpr bool kPrefer256x128 = false;
     struct Params {
         const uint8_t * W;              // row-major array of 18-byte block_q4_0
         int             stride_w_bytes; // (K / 32) * 18

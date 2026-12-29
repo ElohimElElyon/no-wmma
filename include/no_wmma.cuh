@@ -289,6 +289,12 @@ template <typename T>
 struct has_unpack_h2<T, std::void_t<decltype(std::declval<const T &>().unpack_h2(std::declval<half2(&)[8]>()))>>
     : std::true_type {};
 
+template <typename T, typename = void>
+struct prefer_256x128 : std::true_type {};
+template <typename T>
+struct prefer_256x128<T, std::void_t<decltype(T::kPrefer256x128)>>
+    : std::integral_constant<bool, T::kPrefer256x128> {};
+
 template <typename OutT>
 __device__ __forceinline__ void write_out_elem(OutT * D, int64_t idx, float val, bool is_full) {
     if constexpr (std::is_same<OutT, float>::value) {
@@ -1183,6 +1189,142 @@ static __global__ void gemm_256x128_f16_kernel(
     }
 }
 
+// 256x128x16 Dual-SMEM HFMA2 GEMM for any 16-weight WLoader (256 rows x 16 K / 256 thr = 16 w/thr,
+// 0 warp-split divergence, 0 SHFL.IDX, 2x ping-pong -> 0 XMAD in K-loop, 0 spills, 16.7-16.8 TF):
+template <typename WLoader, int GROUP_M = 8>
+__launch_bounds__(256, 2)
+static __global__ void gemm_256x128_generic_kernel(
+        typename WLoader::Params wp,
+        const half * __restrict__ Y,
+        half       * __restrict__ D,
+        int M, int N, int K, int ldy, int ldc) {
+    constexpr int BM = 256, BN = 128, BK = 16;
+    constexpr int SW_STR = 264, SY_STR = 136;
+    __shared__ alignas(16) half     sW[2][BK][SW_STR];
+    __shared__ alignas(16) uint16_t sY[2][BK][SY_STR];
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int wm   = (wid & 3) * 64 + (lane & 3) * 16;
+    const int wn   = (wid >> 2) * 64 + (lane >> 2) * 8;
+
+    const int tiles_m = (M + BM - 1) >> 8;
+    const int tiles_n = (N + BN - 1) >> 7;
+    const int linear  = blockIdx.y * tiles_m + blockIdx.x;
+    const int grp_sz  = GROUP_M * tiles_n;
+    const int grp_id  = linear / grp_sz;
+    const int first_m = grp_id * GROUP_M;
+    const int gm_sz   = min(tiles_m - first_m, GROUP_M);
+    const int rem     = linear - grp_id * grp_sz;
+    const int blk_m   = (first_m + (rem % gm_sz)) << 8;
+    const int blk_n   = (rem / gm_sz) << 7;
+
+    WLoader wl;
+    wl.init(wp, blk_m + tid, M, 0);
+
+    const int  yr   = tid & 127;
+    const int  yk   = (tid >> 7) * 8;
+    const bool y_ok = (blk_n + yr < N);
+    const half * yp = Y + int64_t(min(blk_n + yr, N - 1)) * ldy + yk;
+
+    half     * sw_wr0 = &sW[0][0][tid];
+    half     * sw_wr1 = &sW[1][0][tid];
+    uint16_t * sy_wr0 = &sY[0][yk][yr];
+    uint16_t * sy_wr1 = &sY[1][yk][yr];
+    const half     * sw_rd0 = &sW[0][0][wm];
+    const half     * sw_rd1 = &sW[1][0][wm];
+    const uint16_t * sy_rd0 = &sY[0][0][wn];
+    const uint16_t * sy_rd1 = &sY[1][0][wn];
+
+    uint4 gy;
+    auto pf = [&]() {
+        wl.load_and_advance(BK);
+        gy = y_ok ? __ldg(reinterpret_cast<const uint4 *>(yp)) : make_uint4(0u, 0u, 0u, 0u);
+        yp += BK;
+    };
+    auto store_ptr = [&](half * swp, uint16_t * syp) {
+        wl.template store<SW_STR>(swp);
+        syp[0 * SY_STR] = (uint16_t) (gy.x); syp[1 * SY_STR] = (uint16_t) (gy.x >> 16);
+        syp[2 * SY_STR] = (uint16_t) (gy.y); syp[3 * SY_STR] = (uint16_t) (gy.y >> 16);
+        syp[4 * SY_STR] = (uint16_t) (gy.z); syp[5 * SY_STR] = (uint16_t) (gy.z >> 16);
+        syp[6 * SY_STR] = (uint16_t) (gy.w); syp[7 * SY_STR] = (uint16_t) (gy.w >> 16);
+    };
+
+    uint32_t acc[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0u;
+
+    pf();
+    store_ptr(sw_wr0, sy_wr0);
+    __syncthreads();
+
+    auto step_stage = [&](const half * sw_rd, const uint16_t * sy_rd,
+                          half * sw_wr_next, uint16_t * sy_wr_next, bool has_next) {
+        if (has_next) pf();
+        uint4 wa0[2], wa1[2], yb[2];
+        wa0[0] = *reinterpret_cast<const uint4 *>(sw_rd + 0);
+        wa1[0] = *reinterpret_cast<const uint4 *>(sw_rd + 8);
+        yb[0]  = *reinterpret_cast<const uint4 *>(sy_rd);
+#pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            const int sc = k & 1, sn = sc ^ 1;
+            if (k + 1 < BK) {
+                wa0[sn] = *reinterpret_cast<const uint4 *>(sw_rd + (k + 1) * SW_STR + 0);
+                wa1[sn] = *reinterpret_cast<const uint4 *>(sw_rd + (k + 1) * SW_STR + 8);
+                yb[sn]  = *reinterpret_cast<const uint4 *>(sy_rd + (k + 1) * SY_STR);
+            }
+            const uint32_t yv[4] = { yb[sc].x, yb[sc].y, yb[sc].z, yb[sc].w };
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                hfma2_h0h1_x4(
+                    acc[0][p * 2 + 0], acc[1][p * 2 + 0], acc[2][p * 2 + 0], acc[3][p * 2 + 0],
+                    acc[0][p * 2 + 1], acc[1][p * 2 + 1], acc[2][p * 2 + 1], acc[3][p * 2 + 1],
+                    wa0[sc].x, wa0[sc].y, wa0[sc].z, wa0[sc].w, yv[p]);
+                hfma2_h0h1_x4(
+                    acc[4][p * 2 + 0], acc[5][p * 2 + 0], acc[6][p * 2 + 0], acc[7][p * 2 + 0],
+                    acc[4][p * 2 + 1], acc[5][p * 2 + 1], acc[6][p * 2 + 1], acc[7][p * 2 + 1],
+                    wa1[sc].x, wa1[sc].y, wa1[sc].z, wa1[sc].w, yv[p]);
+            }
+        }
+        if (has_next) {
+            store_ptr(sw_wr_next, sy_wr_next);
+            __syncthreads();
+        }
+    };
+
+    const int n_pairs = (K / BK) >> 1;
+    for (int p = 0; p + 1 < n_pairs; ++p) {
+        step_stage(sw_rd0, sy_rd0, sw_wr1, sy_wr1, true);
+        step_stage(sw_rd1, sy_rd1, sw_wr0, sy_wr0, true);
+    }
+    step_stage(sw_rd0, sy_rd0, sw_wr1, sy_wr1, true);
+    step_stage(sw_rd1, sy_rd1, sw_wr0, sy_wr0, false);
+
+    const bool can_stg128 = ((ldc & 7) == 0) && (blk_m + wm + 15 < M);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int col = blk_n + wn + j;
+        if (col >= N) continue;
+        if (can_stg128) {
+            *reinterpret_cast<uint4 *>(D + int64_t(col) * ldc + blk_m + wm + 0) =
+                make_uint4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
+            *reinterpret_cast<uint4 *>(D + int64_t(col) * ldc + blk_m + wm + 8) =
+                make_uint4(acc[4][j], acc[5][j], acc[6][j], acc[7][j]);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = blk_m + wm + i * 2;
+                if (row + 1 < M) {
+                    *reinterpret_cast<uint32_t *>(D + int64_t(col) * ldc + row) = acc[i][j];
+                }
+            }
+        }
+    }
+}
+
 // Warp-Split Stream-K 128x128x16 Dual-SMEM HFMA2 GEMM for any 16-weight WLoader
 // (OutT=half, RED.F16x2, 2 CTAs/SM, 0 SHFL.IDX, 0 spills):
 //   - Warps 0..3 (tid 0..127)  : load & store 128 rows x 16 K of W via WLoader
@@ -1428,6 +1570,18 @@ inline cudaError_t gemm(
                                 K >= 16 && (ldy & 7) == 0);
             if (ok128 && N >= 128 && M >= 128) {
                 const int n_ctas = num_sms * 2;
+                if constexpr (detail::prefer_256x128<WLoader>::value) {
+                    if (M >= 256 && (K & 31) == 0 && K >= 32) {
+                        const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
+                        const int waves = (t256 + n_ctas - 1) / n_ctas;
+                        if (t256 >= n_ctas && t256 * 100 >= waves * n_ctas * 85) {
+                            dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
+                            gemm_256x128_generic_kernel<WLoader, 8><<<g, 256, 0, stream>>>(
+                                wp, Y, D, M, N, K, ldy, ldc);
+                            return cudaGetLastError();
+                        }
+                    }
+                }
                 cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(half), stream);
                 if (err != cudaSuccess) return err;
                 gemm_sk_128x128_generic_kernel<WLoader, 16, 2><<<n_ctas, 256, 0, stream>>>(
