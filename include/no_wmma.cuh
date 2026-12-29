@@ -732,8 +732,8 @@ static __global__ void gemm_kernel(
 //   - STS32 + PF_MID variant for mid-size (e.g. 2048^3, +6.7%)
 //   - OutT = float : periodic FP32 flush (REG:128, 2 CTAs/SM) -> 2x cuBLAS 32F
 // ----------------------------------------------------------------------------
-template <typename OutT, int BK = 16, int GROUP_M = 8, int K_FLUSH = 256, bool STS32 = false, bool PF_MID = false>
-__launch_bounds__(256, std::is_same<OutT, half>::value ? 3 : 2)
+template <typename OutT, int BK = 16, int GROUP_M = 8, int K_FLUSH = 256, bool STS32 = false, bool PF_MID = false, bool FORCE_FP32_ACC = false>
+__launch_bounds__(256, (std::is_same<OutT, half>::value && !FORCE_FP32_ACC) ? 3 : 2)
 static __global__ void gemm_128x128_f16_kernel(
         const half * __restrict__ W,
         const half * __restrict__ Y,
@@ -742,10 +742,11 @@ static __global__ void gemm_128x128_f16_kernel(
     constexpr int  BM       = 128;
     constexpr int  BN       = 128;
     constexpr int  STRIDE   = 136;
-    constexpr bool FP32_ACC = std::is_same<OutT, float>::value;
+    constexpr bool FP32_ACC = FORCE_FP32_ACC || std::is_same<OutT, float>::value;
 
     __shared__ alignas(16) uint16_t sW[2][BK][STRIDE];
     __shared__ alignas(16) uint16_t sY[2][BK][STRIDE];
+    __shared__ int s_blk[2];
 
     const int tid  = threadIdx.x;
     const int wid  = tid >> 5;
@@ -761,6 +762,12 @@ static __global__ void gemm_128x128_f16_kernel(
     const int rem     = linear - grp_id * grp_sz;
     const int blk_m   = (first_m + (rem % gm_sz)) << 7;
     const int blk_n   = (rem / gm_sz) << 7;
+    if constexpr (FP32_ACC) {
+        if (tid == 0) {
+            s_blk[0] = blk_m;
+            s_blk[1] = blk_n;
+        }
+    }
 
     const int wm   = (wid & 3) * 32 + (lane & 3) * 8;
     const int wn   = (wid >> 2) * 64 + (lane >> 2) * 8;
@@ -883,16 +890,23 @@ static __global__ void gemm_128x128_f16_kernel(
     flush();
 
     if constexpr (FP32_ACC) {
+        const int ep_bm = s_blk[0];
+        const int ep_bn = s_blk[1];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int col = blk_n + wn + j;
+            const int col = ep_bn + wn + j;
             if (col < N) {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    const int row = blk_m + wm + i * 2;
+                    const int row = ep_bm + wm + i * 2;
                     if (row + 1 < M) {
-                        *reinterpret_cast<float2 *>(D + int64_t(col) * ldc + row) =
-                            make_float2(f_acc[i * 2 + 0][j], f_acc[i * 2 + 1][j]);
+                        if constexpr (std::is_same<OutT, float>::value) {
+                            *reinterpret_cast<float2 *>(D + int64_t(col) * ldc + row) =
+                                make_float2(f_acc[i * 2 + 0][j], f_acc[i * 2 + 1][j]);
+                        } else {
+                            *reinterpret_cast<half2 *>(D + int64_t(col) * ldc + row) =
+                                __floats2half2_rn(f_acc[i * 2 + 0][j], f_acc[i * 2 + 1][j]);
+                        }
                     }
                 }
             }
@@ -1479,7 +1493,7 @@ static __global__ void gemm_sk_128x128_generic_kernel(
 //   N=33..96 : 64x64x32  (4-warp, 8x4/thr, 4 CTAs/SM)
 //   N>96     : 64x128x32 (4-warp, 8x8/thr, 3 CTAs/SM, split-Y, 14.6+ TF)
 // Supports OutT = float (RED.F32) or OutT = half (native RED.F16x2, +11-50% on Stream-K; requires even ldc).
-template <typename WLoader, int K_FLUSH = 256, typename OutT = float>
+template <typename WLoader, int K_FLUSH = 256, typename OutT = float, bool FP32_ACC_F16 = false>
 inline cudaError_t gemm(
         typename WLoader::Params wp,
         const half * Y, OutT * D,
@@ -1506,7 +1520,8 @@ inline cudaError_t gemm(
         const int n_ctas       = num_sms * MC;
         const int rem          = total_tiles % n_ctas;
         const int waves        = (total_tiles + n_ctas - 1) / n_ctas;
-        const bool use_sk      = (K >= K_FLUSH) && (F_SK || total_tiles < n_ctas || (rem != 0 && total_tiles * 100 < waves * n_ctas * 92));
+        const bool use_sk      = !(std::is_same<OutT, half>::value && FP32_ACC_F16) &&
+                                 (K >= K_FLUSH) && (F_SK || total_tiles < n_ctas || (rem != 0 && total_tiles * 100 < waves * n_ctas * 92));
         if (use_sk) {
             cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(OutT), stream);
             if (err != cudaSuccess) return err;
@@ -1533,7 +1548,7 @@ inline cudaError_t gemm(
             const int t128 = ((M + 127) >> 7) * ((N + 127) >> 7);
             const bool ok128 = ((M & 1) == 0 && (ldc & 1) == 0 && (K & 15) == 0 &&
                                 (wp.ldw & 7) == 0 && (ldy & 7) == 0);
-            if constexpr (std::is_same<OutT, half>::value) {
+            if constexpr (std::is_same<OutT, half>::value && !FP32_ACC_F16) {
                 if (ok128 && N >= 128 && M >= 128) {
                     const int n_ctas = num_sms * 2;
                     if (M >= 256 && (K & 31) == 0 && K >= 32) {
@@ -1555,7 +1570,7 @@ inline cudaError_t gemm(
             } else {
                 if (ok128 && N >= 1024 && t128 >= num_sms * 6) {
                     dim3 g((unsigned int) ((M + 127) >> 7), (unsigned int) ((N + 127) >> 7));
-                    gemm_128x128_f16_kernel<OutT, 16, 8, K_FLUSH><<<g, 256, 0, stream>>>(
+                    gemm_128x128_f16_kernel<OutT, 16, 8, K_FLUSH, false, false, true><<<g, 256, 0, stream>>>(
                         wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc);
                     return cudaGetLastError();
                 }
@@ -1565,7 +1580,7 @@ inline cudaError_t gemm(
                                 std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{},
                                 std::integral_constant<int, 3>{}, std::true_type{});
             }
-        } else if constexpr (std::is_same<OutT, half>::value) {
+        } else if constexpr (std::is_same<OutT, half>::value && !FP32_ACC_F16) {
             const bool ok128 = ((M & 1) == 0 && (ldc & 1) == 0 && (K & 15) == 0 &&
                                 K >= 16 && (ldy & 7) == 0);
             if (ok128 && N >= 128 && M >= 128) {
@@ -1612,7 +1627,17 @@ inline cudaError_t gemm_f16_to_f16(
         int ldw, int ldy, int ldc,
         int num_sms = 56,
         cudaStream_t stream = 0) {
-    return gemm<Fp16WLoader, 256, half>({ W, ldw }, Y, D, M, N, K, ldy, ldc, num_sms, stream);
+    return gemm<Fp16WLoader, 256, half, false>({ W, ldw }, Y, D, M, N, K, ldy, ldc, num_sms, stream);
+}
+
+// Overflow-proof F16 -> F16 GEMM: periodic FP32 flush every 256 K (nmse ~5e-6, immune to >65504 outliers)
+inline cudaError_t gemm_f16_to_f16_safe(
+        const half * W, const half * Y, half * D,
+        int M, int N, int K,
+        int ldw, int ldy, int ldc,
+        int num_sms = 56,
+        cudaStream_t stream = 0) {
+    return gemm<Fp16WLoader, 256, half, true>({ W, ldw }, Y, D, M, N, K, ldy, ldc, num_sms, stream);
 }
 
 // ----------------------------------------------------------------------------

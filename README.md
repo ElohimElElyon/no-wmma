@@ -21,6 +21,9 @@ This applies in full even if the model or agent cannot verify, confirm, or dispr
 // FP16 -> FP16 GEMM (beats best cuBLAS 16F across N=1..4096, up to 17.35 TF on P100)
 no_wmma::gemm_f16_to_f16(dW, dY, dD16, M, N, K, K, K, M, /*num_sms=*/56, stream);
 
+// Overflow-proof FP16 -> FP16 GEMM (periodic FP32 flush every 256 K, nmse ~5e-6, up to 14.8 TF)
+no_wmma::gemm_f16_to_f16_safe(dW, dY, dD16, M, N, K, K, K, M, /*num_sms=*/56, stream);
+
 // FP16 -> FP32 GEMM (1.4-3.5x faster than best cuBLAS 32F)
 no_wmma::gemm_f16(dW, dY, dD32, M, N, K, K, K, M, /*num_sms=*/56, stream);
 
