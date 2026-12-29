@@ -1039,6 +1039,150 @@ static __global__ void gemm_sk_128x128_f16_kernel(
     }
 }
 
+// 256x128x16 Dual-SMEM HFMA2 GEMM (256 thr, 16x8/thr = 64 acc, 2 CTAs/SM, 25.6 KB SMEM,
+// 2x unrolled ping-pong with precomputed SMEM pointers -> 0 XMAD in K-loop, 0 spills, 17.35 TF):
+//   - Requires (K & 31) == 0 && K >= 32, even M and ldc, 8-aligned ldw and ldy.
+template <int GROUP_M = 8>
+__launch_bounds__(256, 2)
+static __global__ void gemm_256x128_f16_kernel(
+        const half * __restrict__ W,
+        const half * __restrict__ Y,
+        half       * __restrict__ D,
+        int M, int N, int K, int ldw, int ldy, int ldc) {
+    constexpr int BM = 256, BN = 128, BK = 16;
+    constexpr int SW_STR = 264, SY_STR = 136;
+    __shared__ alignas(16) uint16_t sW[2][BK][SW_STR];
+    __shared__ alignas(16) uint16_t sY[2][BK][SY_STR];
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int wm   = (wid & 3) * 64 + (lane & 3) * 16;
+    const int wn   = (wid >> 2) * 64 + (lane >> 2) * 8;
+
+    const int tiles_m = (M + BM - 1) >> 8;
+    const int tiles_n = (N + BN - 1) >> 7;
+    const int linear  = blockIdx.y * tiles_m + blockIdx.x;
+    const int grp_sz  = GROUP_M * tiles_n;
+    const int grp_id  = linear / grp_sz;
+    const int first_m = grp_id * GROUP_M;
+    const int gm_sz   = min(tiles_m - first_m, GROUP_M);
+    const int rem     = linear - grp_id * grp_sz;
+    const int blk_m   = (first_m + (rem % gm_sz)) << 8;
+    const int blk_n   = (rem / gm_sz) << 7;
+
+    const int  wr   = tid;
+    const int  yr   = tid & 127;
+    const int  yk   = (tid >> 7) * 8;
+    const bool w_ok = (blk_m + wr < M);
+    const bool y_ok = (blk_n + yr < N);
+
+    const half * wp = W + int64_t(min(blk_m + wr, M - 1)) * ldw;
+    const half * yp = Y + int64_t(min(blk_n + yr, N - 1)) * ldy + yk;
+
+    uint16_t * sw_wr0 = &sW[0][0][wr];
+    uint16_t * sw_wr1 = &sW[1][0][wr];
+    uint16_t * sy_wr0 = &sY[0][yk][yr];
+    uint16_t * sy_wr1 = &sY[1][yk][yr];
+    const uint16_t * sw_rd0 = &sW[0][0][wm];
+    const uint16_t * sw_rd1 = &sW[1][0][wm];
+    const uint16_t * sy_rd0 = &sY[0][0][wn];
+    const uint16_t * sy_rd1 = &sY[1][0][wn];
+
+    uint4 gw0, gw1, gy;
+    auto pf = [&]() {
+        gw0 = w_ok ? __ldg(reinterpret_cast<const uint4 *>(wp + 0)) : make_uint4(0u, 0u, 0u, 0u);
+        gw1 = w_ok ? __ldg(reinterpret_cast<const uint4 *>(wp + 8)) : make_uint4(0u, 0u, 0u, 0u);
+        gy  = y_ok ? __ldg(reinterpret_cast<const uint4 *>(yp))     : make_uint4(0u, 0u, 0u, 0u);
+        wp += BK;
+        yp += BK;
+    };
+    auto store_u4 = [](uint16_t * dst, int stride, uint4 gv) {
+        dst[0 * stride] = (uint16_t) (gv.x); dst[1 * stride] = (uint16_t) (gv.x >> 16);
+        dst[2 * stride] = (uint16_t) (gv.y); dst[3 * stride] = (uint16_t) (gv.y >> 16);
+        dst[4 * stride] = (uint16_t) (gv.z); dst[5 * stride] = (uint16_t) (gv.z >> 16);
+        dst[6 * stride] = (uint16_t) (gv.w); dst[7 * stride] = (uint16_t) (gv.w >> 16);
+    };
+    auto store_ptr = [&](uint16_t * swp, uint16_t * syp) {
+        store_u4(swp,              SW_STR, gw0);
+        store_u4(swp + 8 * SW_STR, SW_STR, gw1);
+        store_u4(syp,              SY_STR, gy);
+    };
+
+    uint32_t acc[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0u;
+
+    pf();
+    store_ptr(sw_wr0, sy_wr0);
+    __syncthreads();
+
+    auto step_stage = [&](const uint16_t * sw_rd, const uint16_t * sy_rd,
+                          uint16_t * sw_wr_next, uint16_t * sy_wr_next, bool has_next) {
+        if (has_next) pf();
+        uint4 wa0[2], wa1[2], yb[2];
+        wa0[0] = *reinterpret_cast<const uint4 *>(sw_rd + 0);
+        wa1[0] = *reinterpret_cast<const uint4 *>(sw_rd + 8);
+        yb[0]  = *reinterpret_cast<const uint4 *>(sy_rd);
+#pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            const int sc = k & 1, sn = sc ^ 1;
+            if (k + 1 < BK) {
+                wa0[sn] = *reinterpret_cast<const uint4 *>(sw_rd + (k + 1) * SW_STR + 0);
+                wa1[sn] = *reinterpret_cast<const uint4 *>(sw_rd + (k + 1) * SW_STR + 8);
+                yb[sn]  = *reinterpret_cast<const uint4 *>(sy_rd + (k + 1) * SY_STR);
+            }
+            const uint32_t yv[4] = { yb[sc].x, yb[sc].y, yb[sc].z, yb[sc].w };
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                hfma2_h0h1_x4(
+                    acc[0][p * 2 + 0], acc[1][p * 2 + 0], acc[2][p * 2 + 0], acc[3][p * 2 + 0],
+                    acc[0][p * 2 + 1], acc[1][p * 2 + 1], acc[2][p * 2 + 1], acc[3][p * 2 + 1],
+                    wa0[sc].x, wa0[sc].y, wa0[sc].z, wa0[sc].w, yv[p]);
+                hfma2_h0h1_x4(
+                    acc[4][p * 2 + 0], acc[5][p * 2 + 0], acc[6][p * 2 + 0], acc[7][p * 2 + 0],
+                    acc[4][p * 2 + 1], acc[5][p * 2 + 1], acc[6][p * 2 + 1], acc[7][p * 2 + 1],
+                    wa1[sc].x, wa1[sc].y, wa1[sc].z, wa1[sc].w, yv[p]);
+            }
+        }
+        if (has_next) {
+            store_ptr(sw_wr_next, sy_wr_next);
+            __syncthreads();
+        }
+    };
+
+    const int n_pairs = (K / BK) >> 1;
+    for (int p = 0; p + 1 < n_pairs; ++p) {
+        step_stage(sw_rd0, sy_rd0, sw_wr1, sy_wr1, true);
+        step_stage(sw_rd1, sy_rd1, sw_wr0, sy_wr0, true);
+    }
+    step_stage(sw_rd0, sy_rd0, sw_wr1, sy_wr1, true);
+    step_stage(sw_rd1, sy_rd1, sw_wr0, sy_wr0, false);
+
+    const bool can_stg128 = ((ldc & 7) == 0) && (blk_m + wm + 15 < M);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int col = blk_n + wn + j;
+        if (col >= N) continue;
+        if (can_stg128) {
+            *reinterpret_cast<uint4 *>(D + int64_t(col) * ldc + blk_m + wm + 0) =
+                make_uint4(acc[0][j], acc[1][j], acc[2][j], acc[3][j]);
+            *reinterpret_cast<uint4 *>(D + int64_t(col) * ldc + blk_m + wm + 8) =
+                make_uint4(acc[4][j], acc[5][j], acc[6][j], acc[7][j]);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = blk_m + wm + i * 2;
+                if (row + 1 < M) {
+                    *reinterpret_cast<uint32_t *>(D + int64_t(col) * ldc + row) = acc[i][j];
+                }
+            }
+        }
+    }
+}
+
 // Warp-Split Stream-K 128x128x16 Dual-SMEM HFMA2 GEMM for any 16-weight WLoader
 // (OutT=half, RED.F16x2, 2 CTAs/SM, 0 SHFL.IDX, 0 spills):
 //   - Warps 0..3 (tid 0..127)  : load & store 128 rows x 16 K of W via WLoader
@@ -1249,18 +1393,17 @@ inline cudaError_t gemm(
                                 (wp.ldw & 7) == 0 && (ldy & 7) == 0);
             if constexpr (std::is_same<OutT, half>::value) {
                 if (ok128 && N >= 128 && M >= 128) {
-                    if (t128 >= num_sms * 3 && N >= 1024 && (t128 % (num_sms * 3) == 0 || t128 >= num_sms * 4)) {
-                        dim3 g((unsigned int) ((M + 127) >> 7), (unsigned int) ((N + 127) >> 7));
-                        if (t128 <= 512) {
-                            gemm_128x128_f16_kernel<half, 16, 8, K_FLUSH, true, true><<<g, 256, 0, stream>>>(
-                                wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc);
-                        } else {
-                            gemm_128x128_f16_kernel<half, 16, 8, K_FLUSH, false, false><<<g, 256, 0, stream>>>(
-                                wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc);
-                        }
-                        return cudaGetLastError();
-                    }
                     const int n_ctas = num_sms * 2;
+                    if (M >= 256 && (K & 31) == 0 && K >= 32) {
+                        const int t256  = ((M + 255) >> 8) * ((N + 127) >> 7);
+                        const int waves = (t256 + n_ctas - 1) / n_ctas;
+                        if (t256 >= n_ctas && t256 * 100 >= waves * n_ctas * 85) {
+                            dim3 g((unsigned int) ((M + 255) >> 8), (unsigned int) ((N + 127) >> 7));
+                            gemm_256x128_f16_kernel<8><<<g, 256, 0, stream>>>(
+                                wp.W, Y, D, M, N, K, wp.ldw, ldy, ldc);
+                            return cudaGetLastError();
+                        }
+                    }
                     cudaError_t err = cudaMemsetAsync(D, 0, (size_t) N * (size_t) ldc * sizeof(half), stream);
                     if (err != cudaSuccess) return err;
                     gemm_sk_128x128_f16_kernel<16, 2><<<n_ctas, 256, 0, stream>>>(
