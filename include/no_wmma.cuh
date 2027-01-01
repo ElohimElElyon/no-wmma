@@ -1,3 +1,7 @@
+// MIT
+// Copyright (c) 2026 ElohimElElyon
+//
+// Pure-HFMA2 FP16/BF16/FP8/FP4/INTQ GEMM, SHFL GEMV, and Grouped-MoE for GP100 (sm_60).
 #pragma once
 
 #include <cuda_fp16.h>

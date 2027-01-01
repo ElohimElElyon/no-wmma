@@ -1,3 +1,6 @@
+// MIT
+// Copyright (c) 2026 ElohimElElyon
+//
 #pragma once
 
 // Optional WLoader adapters connecting no-bf16, no-fp8, no-fp4, and no-intq directly
